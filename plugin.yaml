@@ -1,0 +1,10 @@
+name: matrix-utils
+version: 0.1.0
+manifest_version: 2
+api_version: 1
+description: Text-only Matrix utilities - /newroom private encrypted rooms and command discovery (! lists commands).
+homepage: https://github.com/Iamlel/hermes-matrix-utils
+license: MIT
+tags: [matrix, text, commands]
+provides_hooks: [pre_gateway_dispatch, pre_llm_call]
+python_runtime: external
