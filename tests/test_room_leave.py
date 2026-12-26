@@ -2979,3 +2979,178 @@ def test_multiplex_unscoped_secondary_adapter_never_borrows_launch_body(
     assert "UnscopedSecretError" not in ours[0] and "outcome=error" not in ours[0]
     assert hs.requests == [] and _rows(tmp_path) == []
     assert all(_alive(store, entry) for entry in sessions.values())
+
+
+# ── Correction 2: empty private owner DM (no conversation/routes yet) ────────────────────────────────────────
+
+@NEEDS_PATCHED_CORE
+def test_c2_empty_owner_dm_bot_leaves_and_forgets(tmp_path, store, caplog):
+    """(a) Owner creates a private encrypted invite-only DM, sends nothing (no routes in store), and leaves:
+    the bot leaves and forgets the room and logs ``outcome=nothing ... bot-leave=forgotten``."""
+    hs = Homeserver()
+    with caplog.at_level(logging.INFO):
+        outcome = _deliver(_watcher(hs, tmp_path), Adapter(store), _leave(), hs)
+    assert outcome == "nothing"
+    assert _posts(hs) == [
+        ("POST", f"/_matrix/client/v3/rooms/{ROOM}/leave"),
+        ("POST", f"/_matrix/client/v3/rooms/{ROOM}/forget"),
+    ]
+    ours = _our_logs(caplog)
+    assert len(ours) == 1 and "outcome=nothing" in ours[0] and "bot-leave=forgotten" in ours[0]
+    assert [row[1] for row in _rows(tmp_path)] == ["nothing"]
+
+
+@pytest.mark.parametrize("kind", [
+    "home-env", "home-adapter", "allowed-room", "config-room", "cron-room",
+    "webhook-room", "kanban-wake", "shared-chat",
+])
+def test_c2_empty_owner_dm_protected_or_home_room_does_not_leave(tmp_path, home, store, monkeypatch, caplog, kind):
+    """(b) Every protection (Home room, allowed rooms, operator config/cron/webhook, Kanban wake sub, Shared Chat)
+    still blocks leaving when the room has no routes."""
+    hs = Homeserver()
+    secrets = dict(SECRETS)
+    adapter = Adapter(store)
+    event = _leave()
+
+    if kind == "home-env":
+        secrets["MATRIX_HOME_ROOM"] = ROOM
+    elif kind == "home-adapter":
+        adapter = Adapter(store, home_room=ROOM)
+    elif kind == "allowed-room":
+        event = _leave(room=MAIN)
+    elif kind == "config-room":
+        (home / "config.yaml").write_text(f"plugins:\n  entries:\n    other:\n      room: '{ROOM}'\n")
+    elif kind == "cron-room":
+        (home / "cron" / "jobs.json").write_text(json.dumps({"jobs": [{"id": "j1", "origin": {"chat_id": ROOM}}]}))
+    elif kind == "webhook-room":
+        (home / "webhook_subscriptions.json").write_text(json.dumps([{"chat_id": ROOM}]))
+    elif kind == "kanban-wake":
+        _write_kanban_sub(home / "kanban.db", chat_id=ROOM, delivery_mode="wake")
+    elif kind == "shared-chat":
+        monkeypatch.setattr(nr, "_load_config", lambda: _policy(ROOM), raising=False)
+
+    with caplog.at_level(logging.INFO):
+        outcome = _deliver(_watcher(hs, tmp_path, secrets), adapter, event, hs)
+    expected = "shared" if kind == "shared-chat" else "protected"
+    assert outcome == expected and _posts(hs) == []
+
+
+@pytest.mark.parametrize("phase", ["before", "now", "late"])
+def test_c2_empty_owner_dm_with_third_member_does_not_leave(tmp_path, store, phase):
+    """(c) A room with a third member (before leave, currently, or joining between checks) is never left."""
+    hs = Homeserver()
+    if phase == "before":
+        hs.others_before[ROOM] = {GUEST: "join"}
+        watcher = _watcher(hs, tmp_path)
+    elif phase == "now":
+        hs.others_now[ROOM] = {GUEST: "invite"}
+        watcher = _watcher(hs, tmp_path)
+    else:
+        real = hs.handler
+        looks = []
+
+        async def handler(request):
+            if unquote(request.url.path) == f"/_matrix/client/v3/rooms/{ROOM}/members":
+                looks.append(1)
+                if len(looks) == 2:
+                    hs.others_now[ROOM] = {GUEST: "join"}
+            return await real(request)
+
+        def rooms(scope):
+            return nr.MatrixRooms(scope, httpx.AsyncClient(base_url=scope.homeserver,
+                                                           transport=httpx.MockTransport(handler)))
+
+        watcher = rl.LeaveWatcher(lambda: tmp_path / "leave.db", get_secret=SECRETS.get, rooms=rooms, settle_s=0)
+
+    assert _deliver(watcher, Adapter(store), _leave(), hs) == "not-dm"
+    assert _posts(hs) == []
+
+
+def test_c2_empty_owner_dm_with_leave_unlinked_dm_false_does_not_leave(tmp_path, store, monkeypatch, caplog):
+    """(d) ``leave_unlinked_dm: false`` disables the bot leave on an empty owner DM too."""
+    monkeypatch.setattr(nr, "_load_config", lambda: _leave_setting(False), raising=False)
+    hs = Homeserver()
+    with caplog.at_level(logging.INFO):
+        outcome = _deliver(_watcher(hs, tmp_path), Adapter(store), _leave(), hs)
+    assert outcome == "nothing" and _posts(hs) == []
+    ours = _our_logs(caplog)
+    assert len(ours) == 1 and "outcome=nothing" in ours[0]
+    expected_bot_leave = "bot-leave=disabled" if PATCHED_CORE else "bot-leave=skipped"
+    assert expected_bot_leave in ours[0]
+
+
+@pytest.mark.parametrize("stage", [
+    "before-private",
+    pytest.param("before-leave", marks=NEEDS_PATCHED_CORE),
+])
+def test_c2_empty_owner_dm_rejoin_between_checks_does_not_leave(tmp_path, store, caplog, stage):
+    """(e) If the owner rejoins between the confirmation check and the pre-leave check, the bot does not leave."""
+    hs = Homeserver()
+    if stage == "before-private":
+        hs.then[(ROOM, OWNER)] = ["leave", "join"]
+    else:
+        hs.then[(ROOM, OWNER)] = ["leave", "leave", "join"]
+    with caplog.at_level(logging.INFO):
+        outcome = _deliver(_watcher(hs, tmp_path), Adapter(store), _leave(), hs)
+    assert _posts(hs) == []
+    if stage == "before-private":
+        assert outcome == "rejoined"
+    else:
+        assert outcome == "nothing"
+        ours = _our_logs(caplog)
+        assert len(ours) == 1 and "outcome=nothing" in ours[0] and "bot-leave=rejoined" in ours[0]
+
+
+@pytest.mark.parametrize("problem", [
+    "public", "knock", "missing-join-rule", "unencrypted",
+    pytest.param("flipped-before-leave", marks=NEEDS_PATCHED_CORE),
+])
+def test_c2_empty_owner_dm_not_invite_only_or_unencrypted_does_not_leave(tmp_path, store, caplog, problem):
+    """(f) An empty owner DM that is not invite-only (or not encrypted, or flips before ``/leave``) is never left."""
+    hs = Homeserver()
+    if problem == "public":
+        hs.join_rules[ROOM] = "public"
+        watcher = _watcher(hs, tmp_path)
+    elif problem == "knock":
+        hs.join_rules[ROOM] = "knock"
+        watcher = _watcher(hs, tmp_path)
+    elif problem == "missing-join-rule":
+        hs.join_rules[ROOM] = None
+        watcher = _watcher(hs, tmp_path)
+    elif problem == "unencrypted":
+        hs.encryption[ROOM] = None
+        watcher = _watcher(hs, tmp_path)
+    else:
+        rule_checks = []
+        rule_path = f"/_matrix/client/v3/rooms/{ROOM}/state/m.room.join_rules/"
+
+        def flip_rule(_request):
+            rule_checks.append(1)
+            return httpx.Response(200, json={"join_rule": "invite" if len(rule_checks) == 1 else "public"})
+
+        hs.overrides[rule_path] = flip_rule
+        watcher = _watcher(hs, tmp_path)
+
+    with caplog.at_level(logging.INFO):
+        outcome = _deliver(watcher, Adapter(store), _leave(), hs)
+    assert _posts(hs) == []
+    if problem == "flipped-before-leave":
+        assert outcome == "nothing"
+        ours = _our_logs(caplog)
+        assert len(ours) == 1 and "outcome=nothing" in ours[0] and "bot-leave=not-invite-only" in ours[0]
+    else:
+        assert outcome == "not-private"
+
+
+def test_c2_empty_owner_dm_on_stock_core_without_unlink_route_does_nothing(tmp_path, store, monkeypatch, caplog):
+    """(g) Stock core (no ``SessionStore.unlink_route``): leaving an empty owner DM still does nothing at all
+    (no ``/leave``, no ``/forget``, ``bot-leave=skipped``)."""
+    from gateway.session import SessionStore
+
+    monkeypatch.delattr(SessionStore, "unlink_route", raising=False)
+    hs = Homeserver()
+    with caplog.at_level(logging.INFO):
+        outcome = _deliver(_watcher(hs, tmp_path), Adapter(store), _leave(), hs)
+    assert outcome == "nothing" and _posts(hs) == []
+    ours = _our_logs(caplog)
+    assert len(ours) == 1 and "outcome=nothing" in ours[0] and "bot-leave=skipped" in ours[0]

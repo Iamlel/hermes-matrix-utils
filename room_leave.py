@@ -1,7 +1,8 @@
 """When the configured owner leaves a room that was their DM with this bot, release that DM's route bindings (the room
 route and its thread routes), the way Hermes handles a Telegram DM topic deleted in Telegram. No stored conversation is
 deleted, ended, archived or relabelled; the returning owner's next prompt in that room starts a fresh conversation.
-After every DM route of the room is unlinked (outcome ``unbound`` only), and unless disabled via
+After every DM route of the room is unlinked (outcome ``unbound``), or when an encrypted, invite-only owner DM had
+no DM route yet (outcome ``nothing``, on a core with ``SessionStore.unlink_route``), and unless disabled via
 ``plugins.entries.matrix-utils.settings.leave_unlinked_dm: false``, the bot itself leaves and then forgets the room
 through the plain Matrix client API with its own token (after re-running the last-look checks and confirming the room
 is invite-only via ``m.room.join_rules``).
@@ -740,13 +741,16 @@ class LeaveWatcher:
             plan = await asyncio.to_thread(cleanup_plan, store, adapter, room, scope.owner)
             if await asyncio.to_thread(protected, room, scope, adapter, self._secret, plan):
                 return self._log("protected")
-            if not plan.routes:
-                return self._log("nothing")
-            verdict = await current_view(rooms, room, event_id, scope.owner, bot)  # the last look before releasing
+            verdict = await current_view(rooms, room, event_id, scope.owner, bot)  # the last look before acting
             if verdict != "ok":  # a rejoin, or someone else in the room, since the first look
                 return self._log(verdict)
             if not await private_room(rooms, room):
                 return self._log("not-private")
+            if not plan.routes:
+                if not callable(getattr(store, "unlink_route", None)):
+                    return self._log("nothing")
+                bot_leave = await self._leave_and_forget(rooms, scope, room, event_id, bot, adapter, store, plan)
+                return self._log("nothing", 0, 0, True, bot_leave)
             outcome, released, kept, cleanup_ok, evict_ok = await self._release_all(
                 rooms, scope, room, event_id, bot, adapter, store, runner, plan)
             if outcome != "unbound":
