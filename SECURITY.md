@@ -14,7 +14,7 @@ Report vulnerabilities privately using GitHub Security Advisories:
 
 Include:
 
-- A description of the issue and the affected file or command (`/newroom` or command discovery).
+- A description of the issue and the affected file or command (`/newroom`, command discovery, or leave cleanup).
 - Steps to reproduce or a minimal proof of concept.
 - Any relevant Hermes and Matrix homeserver versions.
 

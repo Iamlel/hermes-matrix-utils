@@ -2,7 +2,7 @@ name: matrix-utils
 version: 0.1.0
 manifest_version: 2
 api_version: 1
-description: Text-only Matrix utilities - /newroom private encrypted rooms and command discovery (! lists commands).
+description: Text-only Matrix utilities for the owner's DM with the bot - /newroom private encrypted rooms, command discovery (! lists commands), and releasing that DM's conversation binding when the owner leaves it (stored conversations are kept; after a full unlink of an encrypted invite-only DM the bot also leaves and forgets the room unless leave_unlinked_dm is disabled). Acts only in that DM, never in group or Shared Chat rooms.
 homepage: https://github.com/Iamlel/hermes-matrix-utils
 license: MIT
 tags: [matrix, text, commands]

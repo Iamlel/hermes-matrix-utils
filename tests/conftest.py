@@ -31,3 +31,27 @@ def ensure_plugin_package() -> None:
 
 
 ensure_plugin_package()
+
+# Utils' own reader of the Shared Chat opt-in, captured before any test replaces it (the real-loader test uses it).
+REAL_LOAD_CONFIG = getattr(importlib.import_module("matrix_utils.newroom"), "_load_config", None)
+
+
+try:
+    import pytest
+except ImportError:  # the stdlib-only registration run (python3 -m unittest) never loads this as a conftest
+    pytest = None
+
+if pytest is not None:
+    @pytest.fixture(autouse=True)
+    def _no_shared_chat_policy_unless_a_test_sets_one(monkeypatch):
+        """Never read a real ``config.yaml``: the Shared Chat opt-in Utils reads (``newroom._load_config``) is an
+        empty config unless a test sets one, and the process-lifetime memory of named rooms starts empty."""
+        from matrix_utils import newroom
+
+        monkeypatch.setattr(newroom, "_load_config", lambda: {}, raising=False)
+        named = getattr(newroom, "_shared_chat_named", None)
+        if named is not None:
+            named.clear()
+        yield
+        if named is not None:
+            named.clear()

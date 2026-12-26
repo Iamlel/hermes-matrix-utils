@@ -14,7 +14,46 @@ from matrix_utils import newroom as nr
 
 OWNER = "@owner:example.invalid"
 OTHER = "@guest:example.invalid"
-MAIN = "!main:example.invalid"
+BOT = "@bot:example.invalid"
+MAIN = "!main:example.invalid"  # in these tests: the owner's DM with the bot (and an allowed room)
+DM = "!dm:example.invalid"  # another owner+bot DM, not allowlisted
+SHARED = "!shared:example.invalid"  # a Shared Chat group room, allowlisted
+
+
+class Roster:
+    """A fake homeserver for the read-only DM check: whoami and ``/rooms/{id}/members``. Synthetic ids only."""
+
+    def __init__(self):
+        self.rooms = {MAIN: [OWNER, BOT], DM: [OWNER, BOT], "!other:example.invalid": [OWNER, BOT],
+                      SHARED: [OWNER, BOT, OTHER]}
+        self.requests: list[str] = []
+        self.fail = None
+
+    def handler(self, request):
+        import httpx
+        from urllib.parse import unquote
+
+        path = unquote(request.url.path)
+        self.requests.append(path)
+        if self.fail is not None:
+            return self.fail
+        if path == "/_matrix/client/v3/account/whoami":
+            return httpx.Response(200, json={"user_id": BOT})
+        for room, joined in self.rooms.items():
+            if path == f"/_matrix/client/v3/rooms/{room}/members":
+                return httpx.Response(200, json={"chunk": [
+                    {"type": "m.room.member", "state_key": user, "content": {"membership": "join"}} for user in joined]})
+        return httpx.Response(404, json={"errcode": "M_NOT_FOUND"})
+
+
+@pytest.fixture
+def roster(monkeypatch):
+    import httpx
+
+    fake = Roster()
+    monkeypatch.setattr(cd, "_matrix_rooms", lambda scope: nr.MatrixRooms(scope, httpx.AsyncClient(
+        base_url=scope.homeserver, transport=httpx.MockTransport(fake.handler))))
+    return fake
 
 
 def _matrix_platform():
@@ -23,10 +62,10 @@ def _matrix_platform():
     return Platform.MATRIX
 
 
-def _source(user=OWNER, chat=MAIN, thread=None, platform=None):
+def _source(user=OWNER, chat=MAIN, thread=None, platform=None, chat_type="dm"):
     from gateway.session import SessionSource
 
-    return SessionSource(platform=platform or _matrix_platform(), chat_id=chat, chat_type="dm", user_id=user,
+    return SessionSource(platform=platform or _matrix_platform(), chat_id=chat, chat_type=chat_type, user_id=user,
                          user_name="Owner", thread_id=thread)
 
 
@@ -85,7 +124,7 @@ class Gateway:
 
 
 @pytest.fixture
-def commands(monkeypatch):
+def commands(monkeypatch, roster):
     """A plugin table with /newroom and another plugin command, and two skills; nothing may be invoked."""
     import agent.skill_commands as skill_commands
     import hermes_cli.plugins as hermes_plugins
@@ -100,7 +139,7 @@ def commands(monkeypatch):
     skills = {"/meditate": {"description": "Guided breathing"}, "/summarise-day": {"description": "Summary"}}
     monkeypatch.setattr(skill_commands, "get_skill_commands", lambda: skills)
     import agent.secret_scope as secret_scope
-    secrets = {"MATRIX_ALLOWED_USERS": OWNER, "MATRIX_ALLOWED_ROOMS": MAIN, "MATRIX_E2EE_MODE": "required",
+    secrets = {"MATRIX_ALLOWED_USERS": OWNER, "MATRIX_ALLOWED_ROOMS": f"{MAIN},{SHARED}", "MATRIX_E2EE_MODE": "required",
                "MATRIX_HOMESERVER": "https://matrix.example.invalid", "MATRIX_ACCESS_TOKEN": "synthetic"}
     monkeypatch.setattr(secret_scope, "get_secret", secrets.get)
     monkeypatch.setattr(cd, "_gateway", None)
@@ -185,7 +224,8 @@ def test_other_platforms_internal_events_and_attachments_are_left_alone(commands
 
 
 def test_the_hook_never_replies_and_never_drops(commands):
-    """Before auth the hook may only rewrite: a skip would silently eat input, and it has no way to reply."""
+    """In the owner's verified DM the hook may only rewrite: a skip there would silently eat the owner's input, and it
+    has no way to reply. (Outside that DM it drops Utils' reserved forms: see the correction-pass tests.)"""
     for text in ["/", "/m", "!", "!m", "/help", "hello", "/m foo"]:
         for running in (False, True):
             result = _hook(_event(text), Gateway(running=running))
@@ -204,7 +244,7 @@ def test_a_failing_hook_leaves_the_message_alone(commands):
 
 def _list(gateway, args="", source=None, monkeypatch=None):
     _bound(gateway, monkeypatch)
-    return cd.ListingCommand()(args, source=source or _source(), session_id="s", platform="matrix")
+    return asyncio.run(cd.ListingCommand()(args, source=source or _source(), session_id="s", platform="matrix"))
 
 
 def _names(reply):
@@ -251,29 +291,38 @@ def test_no_match_says_so(commands, monkeypatch):
         "No command you can use here starts with `!zz`. Send `!` alone for the full list.")
 
 
-def test_newroom_is_listed_only_for_the_owner_in_the_main_room(commands, monkeypatch):
+def test_newroom_is_listed_only_for_the_owner_in_an_owner_bot_dm(commands, monkeypatch):
     assert "!newroom" in _list(Gateway(), "new", monkeypatch=monkeypatch)
-    assert "!newroom" not in _list(Gateway(), "new", source=_source(chat="!other:example.invalid"),
-                                   monkeypatch=monkeypatch)
-    assert "!newroom" not in _list(Gateway(), "new", source=_source(user=OTHER), monkeypatch=monkeypatch)
-    assert "!newroom" not in _list(Gateway(), "new", source=_source(thread="$root"), monkeypatch=monkeypatch)
+    assert "!newroom" in _list(Gateway(), "new", source=_source(chat="!other:example.invalid"),
+                               monkeypatch=monkeypatch)
+    assert "!newroom" in _list(Gateway(), "new", source=_source(thread="$root"), monkeypatch=monkeypatch)
+    # anyone else, or a malformed source: no listing at all (DM-only), let alone /newroom
+    assert _list(Gateway(), "new", source=_source(user=OTHER), monkeypatch=monkeypatch) is None
+    assert _list(Gateway(), "new", source=_source(chat="#alias:example.invalid"), monkeypatch=monkeypatch) is None
+    assert _list(Gateway(), "new", source=_source(thread="not-an-event"), monkeypatch=monkeypatch) is None
 
 
-def test_a_gated_non_admin_sees_only_what_the_gateway_lets_them_run(commands, monkeypatch):
-    reply = _list(Gateway(admins=[OWNER], allowed=["mood", "status", cd.LISTING]), source=_source(user=OTHER),
-                  monkeypatch=monkeypatch)
+ADMIN = "@admin:example.invalid"  # gating where the owner is not an admin: the gateway's policy still filters
+
+
+def test_a_gated_non_admin_owner_sees_only_what_the_gateway_lets_them_run(commands, monkeypatch):
+    reply = _list(Gateway(admins=[ADMIN], allowed=["mood", "status", cd.LISTING]), monkeypatch=monkeypatch)
     assert _names(reply) == {"!help", "!whoami", "!mood", "!status"}  # the floor, plus what the admin allowed; no skills
 
 
-def test_a_gated_non_admin_does_not_see_plugin_commands_they_may_not_run(commands, monkeypatch):
-    reply = _list(Gateway(admins=[OWNER], allowed=["status", cd.LISTING]), source=_source(user=OTHER),
-                  monkeypatch=monkeypatch)
+def test_a_gated_non_admin_owner_does_not_see_plugin_commands_they_may_not_run(commands, monkeypatch):
+    reply = _list(Gateway(admins=[ADMIN], allowed=["status", cd.LISTING]), monkeypatch=monkeypatch)
     assert _names(reply) == {"!help", "!whoami", "!status"} and "!mood" not in reply
 
 
-def test_a_sender_not_allowed_the_listing_is_pointed_to_help_whatever_the_spelling(commands, monkeypatch):
-    reply = _list(Gateway(admins=[OWNER], allowed=["mood"]), source=_source(user=OTHER), monkeypatch=monkeypatch)
+def test_an_owner_not_allowed_the_listing_is_pointed_to_help_whatever_the_spelling(commands, monkeypatch):
+    reply = _list(Gateway(admins=[ADMIN], allowed=["mood"]), monkeypatch=monkeypatch)
     assert reply == cd.NOT_PERMITTED.format(sign="!")
+
+
+def test_a_gated_non_owner_gets_no_utils_listing_at_all(commands, monkeypatch):
+    for allowed in (["mood", "status", cd.LISTING], ["mood"]):
+        assert _list(Gateway(admins=[OWNER], allowed=allowed), source=_source(user=OTHER), monkeypatch=monkeypatch) is None
 
 
 def test_an_admin_under_gating_sees_everything(commands, monkeypatch):
@@ -282,7 +331,7 @@ def test_an_admin_under_gating_sees_everything(commands, monkeypatch):
 
 
 def test_without_the_gateway_nothing_is_listed(commands):
-    assert cd.ListingCommand()("", source=_source()) == cd.UNAVAILABLE  # fail closed: no policy, no list
+    assert asyncio.run(cd.ListingCommand()("", source=_source())) == cd.UNAVAILABLE  # no policy, no list
 
 
 @pytest.mark.parametrize("args", ["m n", "m!", "é", "a" * 65])
@@ -474,4 +523,177 @@ def test_outside_matrix_the_listing_says_so_even_before_any_gateway_is_known(com
     from gateway.config import Platform
 
     assert cd._gateway is None
-    assert cd.ListingCommand()("m", source=_source(platform=Platform.LOCAL)) == cd.NOT_HERE
+    assert asyncio.run(cd.ListingCommand()("m", source=_source(platform=Platform.LOCAL))) == cd.NOT_HERE
+
+
+# ── DM-only: discovery exists only in the owner's verified DM with this bot ──────────────────────────────────
+
+@pytest.mark.parametrize("text", ["!", "!m", "/", "/m"])
+def test_the_owner_in_a_verified_dm_that_is_not_allowlisted_gets_the_rewrite(commands, roster, text):
+    result = _hook(_event(text, source=_source(chat=DM)), Gateway())
+    assert result is not None and result["text"].startswith("/commands-matching")
+    assert f"/_matrix/client/v3/rooms/{DM}/members" in roster.requests
+
+
+SKIP = {"action": "skip", "reason": "matrix-utils: not the owner's verified DM"}
+
+
+@pytest.mark.parametrize("text", ["!", "!m", "/", "/m", "!n"])
+@pytest.mark.parametrize("chat_type", ["group", "channel", "thread"])
+def test_in_a_group_the_hook_never_rewrites_and_makes_zero_room_calls(commands, roster, text, chat_type):
+    """(Superseded: "a no-op" there.) Outside the owner's verified DM nothing is ever rewritten and, for a room the
+    adapter calls a group, no homeserver request is made. ``!`` words stay chat text; a ``/`` form (Utils' reserved
+    slash syntax) is dropped silently, so it can neither reach a model turn nor its visible veto."""
+    for chat in (SHARED, MAIN):  # no Shared Chat policy here: both are ordinary groups
+        result = _hook(_event(text, source=_source(chat=chat, chat_type=chat_type)), Gateway())
+        assert result == (SKIP if text.startswith("/") else None)
+    assert roster.requests == []
+
+
+SHARED_CHAT_CONFIG = {"plugins": {"entries": {"matrix-shared-chat": {"settings": {"policy": {
+    "owner": OWNER, "rooms": {SHARED: {"guests": []}}}}}}}}
+
+
+@pytest.mark.parametrize("text", ["!", "!m", "/", "/m", "!n", "/newroom Trip", "/commands-matching", "/freebusy"])
+@pytest.mark.parametrize("chat_type", ["dm", "group"])
+@pytest.mark.parametrize("running", [False, True])
+def test_f3_in_a_shared_chat_room_utils_stands_aside_with_zero_calls_even_once_its_guests_left(
+        commands, roster, monkeypatch, text, chat_type, running):
+    monkeypatch.setattr(nr, "_load_config", lambda: SHARED_CHAT_CONFIG, raising=False)
+    roster.rooms[SHARED] = [OWNER, BOT]  # guest-empty: the live roster alone would say "owner+bot DM"
+    assert _hook(_event(text, source=_source(chat=SHARED, chat_type=chat_type)), Gateway(running=running)) is None
+    assert roster.requests == []
+
+
+def test_f3_the_listing_and_its_newroom_entry_are_never_offered_in_a_guest_empty_shared_chat_room(
+        commands, roster, monkeypatch):
+    monkeypatch.setattr(nr, "_load_config", lambda: SHARED_CHAT_CONFIG, raising=False)
+    roster.rooms[SHARED] = [OWNER, BOT]
+    assert asyncio.run(cd.owner_dm_verified(_source(chat=SHARED))) is False
+    assert _list(Gateway(), "", source=_source(chat=SHARED), monkeypatch=monkeypatch) is None
+    assert not cd._newroom_allowed(_source(chat=SHARED))
+    assert roster.requests == []
+    assert asyncio.run(cd.owner_dm_verified(_source(chat=DM))) is True  # another DM is unaffected
+
+
+def test_f3_while_the_shared_chat_opt_in_is_unknown_utils_stands_aside_everywhere(commands, roster, monkeypatch):
+    """Utils cannot tell a Shared Chat room then, so it neither acts nor drops anything (Shared Chat, or the
+    gateway, decides); its own turn veto stays the fail-closed backstop."""
+    monkeypatch.setattr(nr, "_load_config", lambda: {"plugins": {"entries": {"matrix-shared-chat": {
+        "settings": {"policy": "broken"}}}}}, raising=False)
+    for chat, chat_type in ((DM, "dm"), (MAIN, "group")):
+        for text in ("!", "/", "/m"):
+            assert _hook(_event(text, source=_source(chat=chat, chat_type=chat_type)), Gateway()) is None
+    assert asyncio.run(cd.owner_dm_verified(_source(chat=DM))) is False
+    assert roster.requests == []
+
+
+@pytest.mark.parametrize("membership", ["joined", "JOIN", "foo", ""])
+def test_f4_an_unknown_membership_value_on_the_roster_is_not_a_dm(commands, roster, monkeypatch, membership):
+    import httpx
+
+    def handler(request):
+        from urllib.parse import unquote
+
+        if unquote(request.url.path) == f"/_matrix/client/v3/rooms/{DM}/members":
+            return httpx.Response(200, json={"chunk": [
+                {"type": "m.room.member", "state_key": OWNER, "content": {"membership": "join"}},
+                {"type": "m.room.member", "state_key": BOT, "content": {"membership": "join"}},
+                {"type": "m.room.member", "state_key": OTHER, "content": {"membership": membership}}]})
+        return Roster.handler(roster, request)
+
+    monkeypatch.setattr(cd, "_matrix_rooms", lambda scope: nr.MatrixRooms(scope, httpx.AsyncClient(
+        base_url=scope.homeserver, transport=httpx.MockTransport(handler))))
+    assert asyncio.run(cd.owner_dm_verified(_source(chat=DM))) is False
+    assert _hook(_event("!m", source=_source(chat=DM)), Gateway()) == SKIP  # refused, and dropped, not rewritten
+
+
+@pytest.mark.parametrize("text", ["/", "/m", "/newroom Trip", "/commands-matching"])
+def test_a_non_owner_authorized_sender_s_reserved_slash_forms_are_dropped_too(commands, roster, text):
+    """The turn veto is sender-agnostic, so the ingress drop is too: whoever is authorized, a reserved ``/`` form
+    outside the owner's DM never becomes a turn (an unauthorized sender is still left to the gateway's auth)."""
+    assert _hook(_event(text, source=_source(user=OTHER, chat=MAIN, chat_type="group")), Gateway()) == SKIP
+    assert _hook(_event(text, source=_source(user="@stranger:example.invalid", chat=MAIN, chat_type="group")),
+                 Gateway()) is None
+    assert roster.requests == []
+
+
+@pytest.mark.parametrize("text", ["/m foo", "/help", "/mood", "!help", "!mood", "hello", "!m", "!"])
+@pytest.mark.parametrize("running", [False, True])
+def test_ordinary_group_traffic_and_valid_commands_are_left_alone(commands, roster, text, running):
+    assert _hook(_event(text, source=_source(chat=MAIN, chat_type="group")), Gateway(running=running)) is None
+    assert roster.requests == []
+
+
+@pytest.mark.parametrize("joined", [[OWNER, BOT, OTHER], [OWNER, BOT, "@peer-bot:example.invalid"], [BOT], [OWNER]])
+def test_a_stale_dm_classification_is_caught_by_the_live_roster(commands, roster, joined):
+    """(Superseded: "left alone".) Refuted by the live roster, the owner's discovery request is dropped silently:
+    in a room the adapter calls a DM it is Utils' request, so it must not become a model turn there."""
+    roster.rooms[DM] = joined
+    for text in ("!m", "!", "/", "/m"):
+        assert _hook(_event(text, source=_source(chat=DM)), Gateway()) == SKIP
+    assert asyncio.run(cd.ListingCommand()("m", source=_source(chat=DM))) is None
+
+
+def test_a_roster_lookup_failure_is_a_no_op(commands, roster, monkeypatch):
+    import httpx
+
+    roster.fail = httpx.Response(500)
+    assert _hook(_event("!m", source=_source(chat=DM)), Gateway()) == SKIP  # (superseded: None) unknown: dropped
+    assert _list(Gateway(), "m", source=_source(chat=DM), monkeypatch=monkeypatch) is None
+
+
+@pytest.mark.parametrize("source", [
+    dict(user=OTHER), dict(user=BOT), dict(chat_type="group"),
+])
+def test_anyone_but_the_owner_or_outside_a_dm_gets_no_rewrite_and_no_listing(commands, roster, monkeypatch, source):
+    gateway = Gateway()
+    assert _hook(_event("!", source=_source(**source)), gateway) is None
+    assert _list(gateway, "", source=_source(**source), monkeypatch=monkeypatch) is None  # typed by name: silent
+    assert roster.requests == []
+
+
+def test_a_relay_delivered_source_is_not_native_and_gets_nothing(commands, roster, monkeypatch):
+    source = _source()
+    source.delivered_via_upstream_relay = True
+    assert _hook(_event("!", source=source), Gateway()) is None
+    assert _list(Gateway(), "", source=source, monkeypatch=monkeypatch) is None
+    assert roster.requests == []
+
+
+def test_a_typed_listing_in_a_shared_group_room_says_nothing(commands, roster, monkeypatch):
+    assert _list(Gateway(), "", source=_source(chat=SHARED, chat_type="group"), monkeypatch=monkeypatch) is None
+    # and even if the adapter's cached classification still said "dm", the live roster has a guest
+    assert _list(Gateway(), "", source=_source(chat=SHARED), monkeypatch=monkeypatch) is None
+
+
+def test_newroom_is_listed_in_any_verified_owner_dm_with_a_multi_room_allowlist(commands, roster, monkeypatch):
+    for chat in (MAIN, DM):
+        assert "!newroom" in _names(_list(Gateway(), "", source=_source(chat=chat), monkeypatch=monkeypatch))
+    assert not cd._newroom_allowed(_source(chat=SHARED, chat_type="group"))
+
+
+def test_in_a_group_the_hook_does_no_work_and_never_consults_the_gateway(commands, roster):
+    """Outside the owner's DM Utils stays out entirely: no session key, no prompt state, no skill scan."""
+    consulted = []
+
+    class Watching(Gateway):
+        def __getattribute__(self, name):
+            if name.startswith("_") and not name.startswith("__"):
+                consulted.append(name)
+            return object.__getattribute__(self, name)
+
+    for chat_type, user in (("group", OWNER), ("dm", OTHER)):
+        assert _hook(_event("!m", source=_source(chat=SHARED, chat_type=chat_type, user=user)), Watching()) is None
+    assert consulted == [] and roster.requests == []
+
+
+@pytest.mark.parametrize("chat", [DM, "!stale:example.invalid"])
+@pytest.mark.parametrize("text", ["/newroom Trip", "/newroom", "/commands-matching m"])
+def test_idle_utils_own_commands_in_an_owner_dm_are_left_to_their_handler_with_no_hook_request(
+        commands, roster, chat, text):
+    """Idle, the gateway dispatches Utils' own command to Utils' handler, which verifies the DM itself (silent when
+    it is not one): the hook neither drops it nor spends a roster request on it."""
+    roster.rooms["!stale:example.invalid"] = [OWNER, BOT, OTHER]
+    assert _hook(_event(text, source=_source(chat=chat)), Gateway()) is None
+    assert roster.requests == []

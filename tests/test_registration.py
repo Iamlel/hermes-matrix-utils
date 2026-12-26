@@ -37,12 +37,12 @@ if "matrix_utils" not in sys.modules:
     _spec.loader.exec_module(_mod)
 
 import matrix_utils  # noqa: E402
-from matrix_utils import command_discovery as cd, newroom as nr  # noqa: E402
+from matrix_utils import command_discovery as cd, newroom as nr, room_leave as rl  # noqa: E402
 
 
 class Ctx:
     def __init__(self):
-        self.hooks, self.commands, self.tools = {}, {}, []
+        self.hooks, self.commands, self.tools, self.platform_handlers = {}, {}, [], []
 
     def register_hook(self, name, cb):
         self.hooks[name] = cb
@@ -52,6 +52,9 @@ class Ctx:
 
     def register_command(self, name, handler, description="", args_hint="", argument_mode=None):
         self.commands[name] = dict(handler=handler, description=description, args_hint=args_hint)
+
+    def register_platform_handler(self, platform, factory):
+        self.platform_handlers.append((platform, factory))
 
 
 class Registration(unittest.TestCase):
@@ -63,6 +66,10 @@ class Registration(unittest.TestCase):
         self.assertEqual(sorted(self.ctx.hooks), ["pre_gateway_dispatch", "pre_llm_call"])
         self.assertEqual(sorted(self.ctx.commands), ["commands-matching", "newroom"])
         self.assertEqual(self.ctx.tools, [])
+        [(platform, factory)] = self.ctx.platform_handlers
+        self.assertEqual(platform, "matrix")
+        self.assertIsInstance(factory.__self__, rl.LeaveWatcher)
+        self.assertEqual(factory.__func__, rl.LeaveWatcher.factory)
         self.assertIs(self.ctx.hooks["pre_gateway_dispatch"], cd.pre_gateway_dispatch)
         self.assertIs(self.ctx.hooks["pre_llm_call"], matrix_utils.pre_llm_call)
         self.assertEqual(matrix_utils.PLUGIN_NAME, "matrix-utils")
@@ -81,10 +88,16 @@ class Registration(unittest.TestCase):
 
     def test_no_voice_imports(self):
         banned = re.compile(r"native_rtc|matrix_caller|bridge|voice|audio|livekit|rtc", re.I)
-        for f in ("__init__.py", "newroom.py", "command_discovery.py"):
+        for f in ("__init__.py", "newroom.py", "command_discovery.py", "room_leave.py"):
             for line in (ROOT / f).read_text().splitlines():
                 if re.match(r"\s*(from|import)\s", line):
                     self.assertIsNone(banned.search(line), (f, line))
+
+    def test_an_older_context_without_platform_handlers_still_registers(self):
+        ctx = Ctx()
+        ctx.register_platform_handler = None
+        matrix_utils.register(ctx)
+        self.assertEqual(sorted(ctx.commands), ["commands-matching", "newroom"])
 
     def test_data_dir_fallback(self):
         with tempfile.TemporaryDirectory() as td:
@@ -157,9 +170,17 @@ class Manifest(unittest.TestCase):
         self.assertEqual(top["provides_hooks"], "[pre_gateway_dispatch, pre_llm_call]")
         self.assertNotIn("provides_tools", top)
         self.assertNotIn("voice", text.lower())
+        self.assertIn("leave", top["description"].lower())
+        self.assertIn("forget", top["description"].lower())
+        self.assertIn("leave_unlinked_dm", top["description"])
+
+    def test_init_docstring_discloses_bot_leave(self):
+        doc = matrix_utils.__doc__ or ""
+        self.assertIn("leaves and forgets", doc)
+        self.assertIn("leave_unlinked_dm", doc)
 
     def test_root_plugin_files_present(self):
-        for name in ("__init__.py", "command_discovery.py", "newroom.py", "plugin.yaml"):
+        for name in ("__init__.py", "command_discovery.py", "newroom.py", "room_leave.py", "plugin.yaml"):
             self.assertTrue((ROOT / name).is_file(), name)
 
 

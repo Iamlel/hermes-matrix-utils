@@ -1,20 +1,30 @@
 """``/newroom <name>`` (and ``!newroom <name>`` from Matrix clients): the owner opens a new private, encrypted room
-with the bot, from the main typed room.
+with the bot, from any DM consisting of exactly the owner and this bot (allowlisted or not, a room this command made
+included), in or out of a thread. Anywhere else (a group, a stale DM, a room explicitly opted into Matrix Shared Chat
+even once every guest has left) it does and says nothing.
 
 A plugin slash command (``ctx.register_command``), so an idle session dispatches it before any model turn. The Matrix
 adapter already turns a known ``!command`` into ``/command``. While a turn is running, the pinned gateway does not
 dispatch plugin commands: it queues the text as the next turn (only built-in commands bypass the busy lane, and only
 they are dropped from that queue). The plugin's ``pre_llm_call`` hook therefore vetoes such a queued ``/newroom`` turn
-(``queued_command_block``): no inference request is made, nothing is run, and the owner is told to send it again. (The pinned ``/help`` lists built-in and skill commands
-only, not plugin commands.) It acts only on a native Matrix event, sent by exactly the configured owner, in exactly
-the configured main typed room, which must itself be private (invite-only, exactly owner and bot) and encrypted. The
-owner and the bot must share a server: the new room does not federate.
+(``queued_command_block``): no inference request is made, nothing is run, and the owner is told to send it again.
+That veto has no room context, so on the adapter-busy lane its fixed notice is posted in a group too (a known gateway
+seam: see README "Queued commands"); every lane the discovery hook sees drops a ``/newroom`` outside the DM instead.
+(The pinned ``/help`` lists built-in and skill commands only, not plugin commands.)
+
+It acts only on a native Matrix event, sent by exactly the configured owner, that the adapter classified as a DM, in a
+room that is not an explicit Shared Chat room (``shared_chat_room``, checked before any request), whose live roster on
+the homeserver is exactly the owner and this bot joined, with nobody else joined, invited or knocking
+(``verified_owner_dm``). Until that is verified nothing is replied, claimed or created (a silent no-op).
+Which rooms reach the command at all is still the gateway's decision (``MATRIX_ALLOWED_ROOMS``, DM classification,
+mention gating): admission grants no privilege here, and this command widens no allowlist. Replies go only to the
+verified DM the owner typed the command in. The owner and the bot must share a server: the new room does not federate.
 
 The new room is created by the bot, private and non-federating, Megolm-encrypted from its first event, with guests
 forbidden and history limited to joined members. Only the owner is invited, and no power is granted beyond the
 defaults.
 
-The triggering event is fetched from the main room and must be a recent message from the owner. (The gateway hands
+The triggering event is fetched from the room it was sent in and must be a recent message from the owner. (The gateway hands
 plugin commands only the message's source, so this cannot tell a native message from one the gateway itself replays
 under the same event id; such a replay is still bound by the per-event idempotence below.)
 
@@ -43,7 +53,7 @@ import secrets
 import sqlite3
 import time
 import unicodedata
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -62,8 +72,6 @@ TITLE_MAX = 64
 REQUEST_KEY = "org.matrix_caller.newroom_request"  # in the new room's m.room.create content (a hash only)
 MAX_ROOMS_SCANNED = 200  # a stamp lookup over more joined rooms than this is inconclusive (never "not found")
 _TIMEOUT_S = 10.0
-UNAVAILABLE = "Room creation isn't available here."
-NOT_ALLOWED = "Only the owner can create rooms, from the main encrypted room."
 USAGE = f"Usage: /newroom <name> (1-{TITLE_MAX} characters, one line)."
 FAILED = "I couldn't create the room."
 UNSURE = ("I couldn't confirm whether the room was created, so I won't try again for this message. Check your invites;"
@@ -71,6 +79,14 @@ UNSURE = ("I couldn't confirm whether the room was created, so I won't try again
 BUSY = "That request is already in progress. If no invite arrives within two minutes, send /newroom again."
 TOO_OLD = "That command is too old to act on; send /newroom again."
 QUEUED = "That /newroom was not run. If I was replying when you sent it, send it again now that I've finished."
+_ROOM_ID = re.compile(r"![!-~]{1,254}")  # any room id form, room-v12 colonless ids included
+_EVENT_ID = re.compile(r"\$[!-~]{1,254}")
+_MXID = re.compile(r"@[a-z0-9._=/+-]+:[A-Za-z0-9.-]+(:\d+)?")  # an exact, canonical user id (no case folding)
+ACTIVE_MEMBERSHIPS = frozenset({"join", "invite", "knock"})  # who is in, or may be let in
+INACTIVE_MEMBERSHIPS = frozenset({"leave", "ban"})  # who is out: the only values that count as "not in the room"
+KNOWN_MEMBERSHIPS = ACTIVE_MEMBERSHIPS | INACTIVE_MEMBERSHIPS  # anything else makes a roster unknown (fail closed)
+SHARED_CHAT = "matrix-shared-chat"  # the Matrix Shared Chat plugin's id: its settings are plugins.entries.<id>
+_UNSET = object()
 _COMMAND_TEXT = re.compile(rf"\s*[/!]{COMMAND}(?=\s|$)", re.IGNORECASE)
 # Where the gateway's own prefixes can end before the original text of a queued turn (gateway/run_inbound.py
 # ``_prepare_inbound_message_text``): every bracketed note it prepends ends ``]\n\n`` (reply context, outermost;
@@ -154,7 +170,7 @@ def server_of(user_id: str) -> str:
 @dataclass(frozen=True)
 class Scope:
     owner: str
-    main_room: str
+    allowed_rooms: frozenset[str]  # gateway admission only (MATRIX_ALLOWED_ROOMS): never a Utils privilege
     homeserver: str
     token: str
 
@@ -173,19 +189,21 @@ def _valid_homeserver(url: str) -> bool:
 
 
 def scope_from(get_secret: Callable[[str], str | None]) -> Scope | None:
-    """Exactly one allowed user (the owner), exactly one allowed room (the main typed room), required E2EE, and a
-    valid HTTPS homeserver origin. Anything else: the command is unavailable (fail closed)."""
+    """Exactly one allowed user (the owner), required E2EE, and a valid HTTPS homeserver origin. The allowed rooms
+    (any number, each a well-formed room id) are the gateway's admission list: they are kept only so cleanup can
+    protect them, and adding one neither disables Utils nor grants it anything there. Anything else: unavailable
+    (fail closed)."""
     users = [u for u in (get_secret("MATRIX_ALLOWED_USERS") or "").split(",") if u.strip()]
-    rooms = [r for r in (get_secret("MATRIX_ALLOWED_ROOMS") or "").split(",") if r.strip()]
+    rooms = [r.strip() for r in (get_secret("MATRIX_ALLOWED_ROOMS") or "").split(",") if r.strip()]
     homeserver = (get_secret("MATRIX_HOMESERVER") or "").rstrip("/")
     token = get_secret("MATRIX_ACCESS_TOKEN") or ""
-    if (len(users) != 1 or len(rooms) != 1 or (get_secret("MATRIX_E2EE_MODE") or "") != "required"
+    if (len(users) != 1 or (get_secret("MATRIX_E2EE_MODE") or "") != "required"
             or not _valid_homeserver(homeserver) or not token):
         return None
-    owner, room = users[0].strip(), rooms[0].strip()
-    if not re.fullmatch(r"@[a-z0-9._=/+-]+:[A-Za-z0-9.-]+(:\d+)?", owner) or not re.fullmatch(r"![!-~]{1,254}", room):
+    owner = users[0].strip()
+    if not _MXID.fullmatch(owner) or not all(_ROOM_ID.fullmatch(room) for room in rooms):
         return None
-    return Scope(owner, room, homeserver, token)
+    return Scope(owner, frozenset(rooms), homeserver, token)
 
 
 class Ledger:
@@ -279,8 +297,8 @@ class MatrixRooms:
                                                   follow_redirects=False)
         self.headers = {"Authorization": f"Bearer {scope.token}"}
 
-    async def _get(self, path: str) -> Any:
-        response = await self.client.get(path, headers=self.headers)
+    async def _get(self, path: str, params: dict[str, Any] | None = None) -> Any:
+        response = await self.client.get(path, headers=self.headers, params=params)
         if response.status_code == 404:
             return None
         response.raise_for_status()
@@ -310,13 +328,25 @@ class MatrixRooms:
             return "no"
         return "ok" if now - sent_at / 1000 <= EVENT_MAX_AGE_S else "late"
 
-    async def is_private_encrypted_pair(self, room_id: str, owner: str, bot: str) -> bool:
-        encryption = await self._get(f"{self._room(room_id)}/state/m.room.encryption/") or {}
-        rules = await self._get(f"{self._room(room_id)}/state/m.room.join_rules/") or {}
-        members = await self._get(f"{self._room(room_id)}/joined_members") or {}
-        joined = members.get("joined")
-        return (encryption.get("algorithm") == ROOM_ENCRYPTION and rules.get("join_rule") == "invite"
-                and isinstance(joined, dict) and set(joined) == {owner, bot})
+    async def event(self, room_id: str, event_id: str) -> dict[str, Any]:
+        """The event as the homeserver has it in that room ({} when it does not know it)."""
+        return await self._get(f"{self._room(room_id)}/event/{quote(event_id, safe='')}") or {}
+
+    async def members(self, room_id: str) -> dict[str, dict[str, Any]] | None:
+        """The room's live roster from the homeserver (``/members``: every member's current ``m.room.member`` state),
+        by user id. None when it is unknown or ambiguous (no room, a malformed or duplicated entry)."""
+        body = await self._get(f"{self._room(room_id)}/members")
+        return member_roster((body or {}).get("chunk"), room_id)
+
+    async def context(self, room_id: str, event_id: str) -> dict[str, Any]:
+        """``/context/{event}`` with no surrounding events: the event and the room state at it ({} when unknown)."""
+        return await self._get(f"{self._room(room_id)}/context/{quote(event_id, safe='')}", {"limit": 0}) or {}
+
+    async def owner_bot_dm(self, room_id: str, owner: str, bot: str) -> bool:
+        """The room is, right now, exactly a DM of ``owner`` and ``bot``: both joined, nobody else joined, invited or
+        knocking (former members who left or were banned do not count). Unknown: no."""
+        roster = await self.members(room_id)
+        return roster is not None and is_owner_bot_pair(roster, owner, bot)
 
     async def find_by_key(self, key: str, owner: str, bot: str) -> str | None:
         """The joined room stamped with ``key``, or None only after every joined room was checked. A stamped room
@@ -345,6 +375,32 @@ class MatrixRooms:
                 and isinstance(joined, dict) and bot in joined and set(joined) <= {owner, bot}
                 and owner_member.get("membership") in ("invite", "join"))
 
+    async def encryption_algorithm(self, room_id: str) -> str | None:
+        """The room's ``m.room.encryption`` ``algorithm`` string, or None when absent or malformed."""
+        encryption = await self._get(f"{self._room(room_id)}/state/m.room.encryption/") or {}
+        algorithm = encryption.get("algorithm")
+        return algorithm if isinstance(algorithm, str) else None
+
+    async def join_rule(self, room_id: str) -> str | None:
+        """The room's ``m.room.join_rules`` ``join_rule`` string, or None when absent or malformed."""
+        rules = await self._get(f"{self._room(room_id)}/state/m.room.join_rules/") or {}
+        rule = rules.get("join_rule")
+        return rule if isinstance(rule, str) else None
+
+    async def _post_action(self, path: str) -> None:
+        response = await self.client.post(path, json={}, headers=self.headers)
+        if response.status_code != 200:
+            response.raise_for_status()
+            raise Unclear(f"HTTP {response.status_code}")
+
+    async def leave(self, room_id: str) -> None:
+        """Have the bot leave ``room_id`` (``POST /_matrix/client/v3/rooms/{roomId}/leave``)."""
+        await self._post_action(f"{self._room(room_id)}/leave")
+
+    async def forget(self, room_id: str) -> None:
+        """Have the bot forget ``room_id`` after leaving (``POST /_matrix/client/v3/rooms/{roomId}/forget``)."""
+        await self._post_action(f"{self._room(room_id)}/forget")
+
     async def create(self, body: dict[str, Any]) -> str:
         try:
             response = await self.client.post("/_matrix/client/v3/createRoom", json=body, headers=self.headers)
@@ -366,9 +422,150 @@ class MatrixRooms:
         return room_id
 
 
+def member_roster(events: Any, room_id: str) -> dict[str, dict[str, Any]] | None:
+    """``m.room.member`` state events by ``state_key``. Other state is skipped. None (unknown) for anything not a list
+    of objects, a member entry for another room, a user listed twice, or a membership that is not exactly one of the
+    spec's five values (``join``, ``invite``, ``knock``, ``leave``, ``ban``): only ``leave`` and ``ban`` ever count
+    as "not in the room", so an unknown or malformed value fails closed instead of reading as a former member."""
+    if not isinstance(events, list):
+        return None
+    roster: dict[str, dict[str, Any]] = {}
+    for event in events:
+        if not isinstance(event, dict):
+            return None
+        if event.get("type") != "m.room.member":
+            continue
+        user, content = event.get("state_key"), event.get("content")
+        membership = content.get("membership") if isinstance(content, dict) else None
+        if (not isinstance(user, str) or not isinstance(membership, str) or membership not in KNOWN_MEMBERSHIPS
+                or user in roster or event.get("room_id", room_id) != room_id):
+            return None
+        roster[user] = event
+    return roster
+
+
+def membership_of(roster: dict[str, dict[str, Any]], user: str) -> str | None:
+    event = roster.get(user)
+    return event["content"]["membership"] if event is not None else None
+
+
+def is_owner_bot_pair(roster: dict[str, dict[str, Any]], owner: str, bot: str) -> bool:
+    """Exactly ``owner`` and ``bot`` joined, and nobody else joined, invited or knocking."""
+    active = {user for user in roster if membership_of(roster, user) in ACTIVE_MEMBERSHIPS}
+    return (owner != bot and active == {owner, bot} and membership_of(roster, owner) == "join"
+            and membership_of(roster, bot) == "join")
+
+
+_shared_chat_named: set[str] = set()  # every room a read of the Shared Chat policy named in this process
+
+
+def _load_config() -> Any:
+    """The active profile's config, read exactly as Shared Chat reads its own settings (the pinned
+    ``PluginContext.get_config`` is ``load_config_readonly()`` -> ``plugins.entries.<id>.settings``)."""
+    from hermes_cli.config import load_config_readonly
+
+    return load_config_readonly()
+
+
+def _failed_read(config: Any) -> bool:
+    """A config.yaml that could not be read or parsed (the loader then serves a ``FailedConfigRead`` fallback)."""
+    try:
+        from hermes_cli.config_read_errors import FailedConfigRead
+    except Exception:  # noqa: BLE001 - without the marker class, the marker attribute decides
+        return getattr(config, "read_error", None) is not None
+    return isinstance(config, FailedConfigRead)
+
+
+def _nested(root: Any, keys: tuple[str, ...], default: Any) -> Any:
+    for key in keys:
+        if not isinstance(root, Mapping) or key not in root:
+            return default
+        root = root[key]
+    return root
+
+
+def shared_chat_rooms() -> frozenset[str] | None:
+    """The rooms the owner explicitly opted into Matrix Shared Chat: every key of its policy's ``rooms``, read from
+    ``plugins.entries.matrix-shared-chat.settings.policy`` (or the legacy ``config`` subtree) exactly as the pinned
+    ``PluginContext.get_config("policy")`` serves it to Shared Chat. A room counts whatever its guest list (an
+    emptied one included), whether its entry is valid or not (Shared Chat quarantines an invalid room: still its
+    room), and whether or not the plugin is loaded. A key is matched as written and stripped.
+
+    Every room named by an earlier read in this process is kept too: Shared Chat keeps quarantining its last good
+    rooms when an edit makes the policy invalid, and Utils cannot judge that validity, so a room once named stays
+    excluded until the gateway restarts (only ever more exclusion, never less).
+
+    None (unknown, so Utils is unavailable everywhere) when the config could not be read or parsed, or the policy,
+    or its ``rooms``, is present but not a mapping: which rooms it names cannot be told."""
+    try:
+        config = _load_config()
+    except Exception:  # noqa: BLE001 - an unreadable config is an unknown opt-in
+        return None
+    if not isinstance(config, Mapping) or _failed_read(config):
+        return None
+    entry = _nested(config, ("plugins", "entries", SHARED_CHAT), None)
+    policy = None
+    if isinstance(entry, Mapping):
+        policy = _nested(entry.get("settings"), ("policy",), _UNSET)
+        if policy is _UNSET:
+            policy = _nested(entry.get("config"), ("policy",), None)
+    if policy is not None:
+        if not isinstance(policy, Mapping):
+            return None
+        rooms = policy.get("rooms")
+        if rooms is not None and not isinstance(rooms, Mapping):
+            return None
+        for key in rooms or {}:
+            _shared_chat_named.update({str(key), str(key).strip()})
+    return frozenset(_shared_chat_named)
+
+
+def shared_chat_room(room: Any) -> bool:
+    """Whether ``room`` is (or, the opt-in being unknown, may be) a Shared Chat room. Utils never acts in one: it is a
+    group feature even when every guest has left and the adapter and the live roster would call it a DM."""
+    rooms = shared_chat_rooms()
+    return rooms is None or room in rooms
+
+
+async def verified_owner_dm(rooms: MatrixRooms, scope: Scope, room_id: str) -> str | None:
+    """The bot's own user id when ``room_id`` is, by the homeserver right now, exactly the owner's DM with this bot;
+    None otherwise. Read-only; raises on a lookup failure (callers treat that as "no")."""
+    bot = await rooms.whoami()
+    if not bot.startswith("@") or ":" not in bot or bot == scope.owner:
+        return None
+    return bot if await rooms.owner_bot_dm(room_id, scope.owner, bot) else None
+
+
+def is_owner_room_source(source: Any, owner: str) -> bool:
+    """From exactly ``owner`` (not a bot) on Matrix, in a room (any ``!`` id), optionally in a thread whose root is
+    an event id (a real thread root, or the adapter's synthetic one: the message itself)."""
+    platform = str(getattr(getattr(source, "platform", None), "value", getattr(source, "platform", "")) or "")
+    room, thread_id = getattr(source, "chat_id", None), getattr(source, "thread_id", None)
+    return (platform == "matrix" and not getattr(source, "is_bot", True) and getattr(source, "user_id", None) == owner
+            and isinstance(room, str) and bool(_ROOM_ID.fullmatch(room))
+            and (thread_id is None or (isinstance(thread_id, str) and bool(_EVENT_ID.fullmatch(thread_id)))))
+
+
+def is_owner_dm_source(source: Any, owner: str) -> bool:
+    """``is_owner_room_source`` that the Matrix adapter classified as a DM (``chat_type == "dm"``) and that arrived
+    natively (not over an upstream relay). Necessary, never sufficient: the adapter's classification can be stale
+    and ``SessionSource.chat_type`` defaults to ``"dm"``, so the live roster is always checked too."""
+    return (is_owner_room_source(source, owner) and getattr(source, "chat_type", None) == "dm"
+            and getattr(source, "delivered_via_upstream_relay", False) is False)
+
+
+def is_owner_command_source(source: Any, owner: str) -> bool:
+    """``is_owner_dm_source`` for a native Matrix message: it carries its event id."""
+    event_id = getattr(source, "message_id", None)
+    return (is_owner_dm_source(source, owner) and isinstance(event_id, str)
+            and bool(_EVENT_ID.fullmatch(event_id)))
+
+
 @dataclass
 class _Progress:
+    verified: bool = False  # the room was confirmed to be the owner's DM with this bot: replies may go there
     may_exist: bool = False  # per run: a create for this request may have been sent (by this run or an earlier one)
+    claim: tuple[Ledger, str, str] | None = None  # this run's (ledger, key, token), freed on an error if unsent
 
 
 class NewRoomCommand:
@@ -387,24 +584,51 @@ class NewRoomCommand:
 
         return get_secret(name)
 
-    async def __call__(self, raw_args: str, *, source: Any = None, **_context: Any) -> str:
+    async def __call__(self, raw_args: str, *, source: Any = None, **_context: Any) -> str | None:
         progress = _Progress()
         try:
             return await self._handle(raw_args, source, progress)
-        except Exception as exc:  # noqa: BLE001 - any failure is a reply: never a fall-through to a model turn
+        except Exception as exc:  # noqa: BLE001 - never a fall-through to a model turn; a reply only in the DM
             logger.info("matrix-utils newroom outcome=error class=%s", type(exc).__name__)
+            if not progress.verified:
+                return None  # not known to be the owner's DM: say nothing there
             return UNSURE if progress.may_exist else FAILED
 
-    async def _handle(self, raw_args: str, source: Any, progress: _Progress) -> str:
+    @staticmethod
+    def _quiet(outcome: str) -> None:
+        """Not (provably) the owner's DM with this bot: no reply, no request beyond the read-only checks."""
+        logger.info("matrix-utils newroom outcome=%s", outcome)
+        return None
+
+    async def _handle(self, raw_args: str, source: Any, progress: _Progress) -> str | None:
         scope = scope_from(self._secret)
         if scope is None:
-            return UNAVAILABLE
-        platform = str(getattr(getattr(source, "platform", None), "value", getattr(source, "platform", "")) or "")
-        event_id = getattr(source, "message_id", None)
-        if (platform != "matrix" or getattr(source, "is_bot", True) or getattr(source, "user_id", None) != scope.owner
-                or getattr(source, "chat_id", None) != scope.main_room or getattr(source, "thread_id", None)
-                or not isinstance(event_id, str) or not event_id.startswith("$")):
-            return NOT_ALLOWED
+            return self._quiet("unavailable")
+        if not is_owner_command_source(source, scope.owner):
+            return self._quiet("not-owner-dm")
+        if await asyncio.to_thread(shared_chat_room, source.chat_id):
+            return self._quiet("shared-chat")  # an explicit Shared Chat room (or an unknown opt-in): no request at all
+        bot_server = server_of(scope.owner)  # the bot's server too: the new room does not federate
+        rooms = self._rooms(scope)
+        try:
+            async with asyncio.timeout(RUN_BUDGET_S):
+                return await self._verified(raw_args, source.message_id, source.chat_id, scope, rooms, bot_server,
+                                            progress)
+        except Exception:
+            if progress.claim is not None:
+                ledger, key, token = progress.claim
+                with contextlib.suppress(Exception):
+                    await asyncio.to_thread(ledger.release, key, token)  # only frees a claim that never sent
+            raise
+        finally:
+            await rooms.client.aclose()
+
+    async def _verified(self, raw_args: str, event_id: str, room: str, scope: Scope, rooms: MatrixRooms,
+                        via: str, progress: _Progress) -> str | None:
+        bot = await verified_owner_dm(rooms, scope, room)
+        if bot is None or server_of(bot) != via:
+            return self._quiet("not-owner-dm")  # a group, a stale DM, the owner absent, an unreadable roster
+        progress.verified = True
         try:
             title = validate_title(raw_args)
         except NewRoomError as exc:
@@ -412,41 +636,23 @@ class NewRoomCommand:
         key = request_key(event_id)
         ledger = await asyncio.to_thread(Ledger, self._ledger_path())
         state, value = await asyncio.to_thread(ledger.claim, key, now=time.time())
-        via = server_of(scope.owner)  # the bot's server too: a create only proceeds when they match
         if state == "created" and value:
-            return f"Room ready: {room_link(value, via)}"  # a re-delivered event: same room, no call
+            return f"Room ready: {room_link(value, via)}"  # a re-delivered event: same room, no create
         if state == "busy" or value is None:
-            return BUSY  # an overlapping dispatch of the same event holds the claim: no call
+            return BUSY  # an overlapping dispatch of the same event holds the claim: no create
         token = value
+        progress.claim = (ledger, key, token)
         progress.may_exist = state == "reclaimed"  # a run that died while sending may have created it
-        rooms = self._rooms(scope)
-        try:
-            async with asyncio.timeout(RUN_BUDGET_S):
-                return await self._run(ledger, rooms, scope, title, key, event_id, token, via, progress)
-        except Exception:
-            with contextlib.suppress(Exception):
-                await asyncio.to_thread(ledger.release, key, token)  # only frees a claim that never sent
-            raise
-        finally:
-            await rooms.client.aclose()
+        return await self._run(ledger, rooms, scope, room, title, key, event_id, token, via, bot, progress)
 
-    async def _run(self, ledger: Ledger, rooms: MatrixRooms, scope: Scope, title: str, key: str, event_id: str,
-                   token: str, via: str, progress: _Progress) -> str:
-        bot = await rooms.whoami()
-        refusal = None
-        if not bot:
-            refusal = FAILED
-        elif (bot == scope.owner or server_of(bot) != via
-                or not await rooms.is_private_encrypted_pair(scope.main_room, scope.owner, bot)):
-            refusal = NOT_ALLOWED
-        else:
-            verdict = await rooms.owner_message(scope.main_room, event_id, scope.owner, now=time.time())
-            refusal = None if verdict == "ok" else TOO_OLD if verdict == "late" else NOT_ALLOWED
-        if refusal is not None:
+    async def _run(self, ledger: Ledger, rooms: MatrixRooms, scope: Scope, room: str, title: str, key: str,
+                   event_id: str, token: str, via: str, bot: str, progress: _Progress) -> str | None:
+        verdict = await rooms.owner_message(room, event_id, scope.owner, now=time.time())
+        if verdict != "ok":
             if progress.may_exist:
                 return UNSURE  # an earlier run's room may exist: say so, and keep the claim
             await asyncio.to_thread(ledger.release, key, token)  # only frees a claim that never sent
-            return refusal
+            return TOO_OLD if verdict == "late" else self._quiet("not-owner-event")  # spoofed or unknown: silent
         if progress.may_exist:  # an earlier run sent a create: never send another, only look it up
             found = await rooms.find_by_key(key, scope.owner, bot)
             if found is None:

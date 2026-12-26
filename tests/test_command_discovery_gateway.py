@@ -26,7 +26,9 @@ from matrix_utils import newroom as nr
 
 OWNER = "@owner:example.invalid"
 GUEST = "@guest:example.invalid"
-MAIN = "!main:example.invalid"
+BOT = "@bot:example.invalid"
+MAIN = "!main:example.invalid"  # here: the owner's DM with the bot
+SHARED = "!shared:example.invalid"  # a Shared Chat group room on the same allowlist
 TIMEOUT = 30  # seconds; pytest-timeout is not installed, so every await is bounded here
 LISTING_FOOTER = "Type them with `!` (your client may also accept `/`). Nothing here was run."
 
@@ -81,6 +83,8 @@ class Wiring:
         self.ran: list[tuple[str, str]] = []  # (command, raw_args) for every plugin handler OTHER than the listing
         self.hooks: list[str] = []
         self.dispatch_results: list = []
+        self.rosters = {MAIN: [OWNER, BOT], "!other:example.invalid": [OWNER, BOT], SHARED: [OWNER, BOT, GUEST]}
+        self.roster_requests: list[str] = []
         self.table = {
             cd.LISTING: {"handler": cd.ListingCommand(), "description": "List the commands you can use here",
                          "args_hint": "[letters]", "plugin": "matrix-utils"},
@@ -141,13 +145,30 @@ def wired(monkeypatch, isolated):
     monkeypatch.setattr(lifecycle, "ainvoke_hook", wiring.ainvoke)
     monkeypatch.setattr(skill_commands, "get_skill_commands", lambda: SKILLS)
     # /newroom's own scope (one owner, one main room, required E2EE, an HTTPS homeserver): synthetic values.
-    scope = {"MATRIX_ALLOWED_USERS": OWNER, "MATRIX_ALLOWED_ROOMS": MAIN, "MATRIX_E2EE_MODE": "required",
+    scope = {"MATRIX_ALLOWED_USERS": OWNER, "MATRIX_ALLOWED_ROOMS": f"{MAIN},{SHARED}", "MATRIX_E2EE_MODE": "required",
              "MATRIX_HOMESERVER": "https://matrix.example.invalid", "MATRIX_ACCESS_TOKEN": "synthetic"}
     real_get_secret = secret_scope.get_secret
     monkeypatch.setattr(secret_scope, "get_secret",
                         lambda name, *a, **k: scope[name] if name in scope else real_get_secret(name, *a, **k))
     # The gateway's own allowlist: the owner only (real authorization below, no _is_user_authorized stub).
     monkeypatch.setenv("MATRIX_ALLOWED_USERS", OWNER)
+    # The DM check's homeserver: a fake behind httpx.MockTransport (never a network request).
+    import httpx
+    from urllib.parse import unquote
+
+    def homeserver(request):
+        path = unquote(request.url.path)
+        wiring.roster_requests.append(path)
+        if path == "/_matrix/client/v3/account/whoami":
+            return httpx.Response(200, json={"user_id": BOT})
+        for room, joined in wiring.rosters.items():
+            if path == f"/_matrix/client/v3/rooms/{room}/members":
+                return httpx.Response(200, json={"chunk": [
+                    {"type": "m.room.member", "state_key": user, "content": {"membership": "join"}} for user in joined]})
+        return httpx.Response(404, json={"errcode": "M_NOT_FOUND"})
+
+    monkeypatch.setattr(cd, "_matrix_rooms", lambda scope: nr.MatrixRooms(scope, httpx.AsyncClient(
+        base_url=scope.homeserver, transport=httpx.MockTransport(homeserver))))
     return wiring
 
 
@@ -423,26 +444,28 @@ async def test_the_hook_runs_before_auth_but_auth_still_decides(wired):
 
 # ── permission filtering through the gateway's own policy ─────────────────────────────────────────────────────
 
-async def test_newroom_is_listed_only_for_the_owner_in_the_main_room(wired, monkeypatch):
+async def test_newroom_is_listed_only_for_the_owner_in_an_owner_bot_dm(wired, monkeypatch):
     monkeypatch.setenv("MATRIX_ALLOWED_USERS", f"{OWNER},{GUEST}")  # gateway auth: both may talk
     runner, _adapter = _runner()
 
     owner_main = await bounded(runner._handle_message(_event("!n")))
     owner_other = await bounded(runner._handle_message(_event("!n", source=_source(chat="!other:example.invalid"))))
-    guest_main = await bounded(runner._handle_message(_event("!n", source=_source(user=GUEST))))
-
     assert "newroom" in _listed(owner_main) and "new" in _listed(owner_main)
-    assert "newroom" not in _listed(owner_other) and "new" in _listed(owner_other)
-    assert "newroom" not in _listed(guest_main) and "new" in _listed(guest_main)
+    assert "newroom" in _listed(owner_other) and "new" in _listed(owner_other)
+    # an authorized guest (even in a room the adapter calls a DM): Utils does not rewrite; the gateway decides
+    assert await bounded(cd.pre_gateway_dispatch(event=_event("!n", source=_source(user=GUEST)), gateway=runner)) is None
     assert wired.ran == []
     _assert_no_turn(runner)
 
 
-def _gated(runner, *, allowed=()):
+ADMIN = "@admin:example.invalid"
+
+
+def _gated(runner, *, allowed=(), admins=(OWNER,)):
     from gateway.config import PlatformConfig
 
     runner.config.platforms[_platform()] = PlatformConfig(
-        enabled=True, token="synthetic", extra={"allow_admin_from": [OWNER], "user_allowed_commands": list(allowed)})
+        enabled=True, token="synthetic", extra={"allow_admin_from": list(admins), "user_allowed_commands": list(allowed)})
 
 
 async def test_under_gating_the_admin_lists_everything(wired, monkeypatch):
@@ -455,24 +478,22 @@ async def test_under_gating_the_admin_lists_everything(wired, monkeypatch):
     _assert_no_turn(runner)
 
 
-async def test_under_gating_a_non_admin_who_may_list_sees_only_what_they_may_run(wired, monkeypatch):
-    monkeypatch.setenv("MATRIX_ALLOWED_USERS", f"{OWNER},{GUEST}")
+async def test_under_gating_a_non_admin_owner_who_may_list_sees_only_what_they_may_run(wired, monkeypatch):
     runner, _adapter = _runner()
-    _gated(runner, allowed=["mood", "status", cd.LISTING])
+    _gated(runner, allowed=["mood", "status", cd.LISTING], admins=[ADMIN])
 
-    reply = await bounded(runner._handle_message(_event("!", source=_source(user=GUEST))))
+    reply = await bounded(runner._handle_message(_event("!")))
     assert set(_listed(reply)) == {"help", "whoami", "mood", "status"}  # no skills, no /newroom, no listing itself
     assert wired.ran == []
     _assert_no_turn(runner)
 
 
-async def test_under_gating_a_non_admin_without_the_listing_permission_gets_their_help(wired, monkeypatch):
-    """A gated non-admin whose ``user_allowed_commands`` lacks the listing gets the built-in ``/help`` (always
+async def test_under_gating_a_non_admin_owner_without_the_listing_permission_gets_their_help(wired, monkeypatch):
+    """A gated non-admin owner whose ``user_allowed_commands`` lacks the listing gets the built-in ``/help`` (always
     allowed, filtered to what they may run) instead of a refusal naming a command they never typed."""
-    monkeypatch.setenv("MATRIX_ALLOWED_USERS", f"{OWNER},{GUEST}")
     runner, _adapter = _runner()
-    _gated(runner, allowed=["mood", "status"])
-    guest = _source(user=GUEST)
+    _gated(runner, allowed=["mood", "status"], admins=[ADMIN])
+    guest = _source()  # the owner, in their DM, as a gated non-admin
 
     reply = await bounded(runner._handle_message(_event("!", source=guest)))
     assert [result for _text, result in wired.dispatch_results] == [{"action": "rewrite", "text": "/help"}]
@@ -707,13 +728,11 @@ async def test_legacy_lane_without_an_authority_does_not_steer_a_busy_bang(wired
 
 # ── idle end to end: the base adapter, with the authority the pinned bootstrap installs ───────────────────────
 
-@pytest.mark.parametrize("chat_type", ["dm", "group"])
 @pytest.mark.parametrize("body", ["/", "/m", "!", "!m"])
-async def test_idle_through_the_base_adapter_the_room_gets_the_listing_and_the_fifo_is_untouched(
-        wired, body, chat_type):
+async def test_idle_through_the_base_adapter_the_room_gets_the_listing_and_the_fifo_is_untouched(wired, body):
     runner, adapter = _runner()
     runner.session_authority = Authority()
-    source = _source(chat_type=chat_type)
+    source = _source(chat_type="dm")
     expected = await bounded(runner._handle_message(_event(body, source=source)))  # the reply the gateway makes
     assert expected.startswith(("Commands you can use here (", "Commands starting with `!m`"))
     wired.dispatch_results.clear()
@@ -903,10 +922,9 @@ async def test_an_exact_skill_bundle_is_never_shadowed_and_is_listed(wired, monk
 
 
 async def test_the_underscore_spelling_cannot_bypass_the_listing_permission(wired, monkeypatch):
-    monkeypatch.setenv("MATRIX_ALLOWED_USERS", f"{OWNER},{GUEST}")
     runner, _adapter = _runner()
-    _gated(runner, allowed=["mood"])
-    guest = _source(user=GUEST)
+    _gated(runner, allowed=["mood"], admins=[ADMIN])
+    guest = _source()  # the owner as a gated non-admin, in their DM
     await bounded(runner._handle_message(_event("!", source=guest)))  # binds the gateway
     for spelling in ("/commands_matching", "/commands-matching"):
         reply = await bounded(runner._handle_message(_event(spelling, source=guest)))
@@ -1035,3 +1053,529 @@ async def test_the_prompt_acceptance_mirror_agrees_with_the_pinned_intercepts(wi
     finally:
         _disarm_prompts(runner, key)
     assert mirror == (real is not None), (state, text, mirror, real)
+
+
+# ── DM-only and Shared Chat coexistence through the real runner (hook order cannot matter) ──────────────────
+
+@pytest.mark.parametrize("body", ["/", "/m", "!", "!m", "!n"])
+@pytest.mark.parametrize("chat_type", ["group", "dm"])  # "dm": a stale adapter classification of the shared room
+async def test_an_owner_discovery_request_in_a_shared_group_room_is_never_rewritten(wired, monkeypatch, body,
+                                                                                  chat_type):
+    """Shared Chat consumes every message in its rooms in ``pre_gateway_dispatch``. Whichever plugin's hook runs
+    first, Utils returns None there, so it can never turn the owner's ``!``/``/m`` into a listing in a group.
+    (Superseded: a ``dm``-classified Shared Chat room used to be decided by the live roster; the explicit Shared
+    Chat opt-in now decides first, with no request, so a guest-empty one cannot pass the pair check.)"""
+    monkeypatch.setattr(nr, "_load_config", lambda: SHARED_CHAT_CONFIG, raising=False)
+    runner, _adapter = _runner()
+    source = _source(chat=SHARED, chat_type=chat_type)
+    result = await bounded(wired.pre_gateway_dispatch(event=_event(body, source=source), gateway=runner))
+    assert result is None
+    assert wired.roster_requests == []  # the opt-in alone ends it: no request in either classification
+    for spelling in ("/commands-matching", "/commands_matching m"):  # typed by name: the listing says nothing
+        assert await bounded(runner._handle_message(_event(spelling, source=source))) is None
+    assert wired.ran == []
+    _assert_no_turn(runner)
+
+
+# ── correction pass (F1/F2/F3): ineligible rooms through the real runner, the real turn veto, Shared Chat ─────
+# A room Utils does not act in must get no Utils post, no model turn for a Utils request, no side effect, and (when
+# the adapter itself calls it a group) no room API call. The model turn below is the pinned turn up to inference:
+# the REAL ``pre_llm_call`` collector runs over the turn's text and a veto ends the turn with its message as the
+# delivered reply (``agent/conversation_loop.py`` ``_turn_without_loop``); otherwise the model is called.
+
+GROUP = "!group:example.invalid"  # an admitted (allowlisted) group: owner, bot and a guest
+STALE = "!stale:example.invalid"  # the adapter still calls it a DM (stale cache), but a guest has joined
+SKIP = "skip"
+SHARED_CHAT_CONFIG = {"plugins": {"entries": {"matrix-shared-chat": {"settings": {"policy": {
+    "owner": OWNER,
+    "rooms": {SHARED: {"guests": [],  # every guest has gone: the guest list is empty, the opt-in stays
+                       "projection": {"label": "Owner", "timezone": "UTC", "entries": []}}}}}}}}}
+
+
+def _turn(runner):
+    """Replace the model turn with the pinned turn up to inference (see above); record what reached the model."""
+    seen = SimpleNamespace(model=[], vetoed=[])
+
+    async def turn(event, source, _quick_key, _generation):
+        from agent.turn_context import _collect_pre_llm_call_context
+
+        blocks: list[str] = []
+        agent = SimpleNamespace(session_id="sess-synthetic", model="synthetic-model", platform="matrix",
+                                _parent_session_id=None, _user_id=source.user_id)
+        _collect_pre_llm_call_context(agent, effective_task_id="task", turn_id="turn", original_user_message=event.text,
+                                      messages=[], conversation_history=[], blocks=blocks)
+        if blocks:
+            seen.vetoed.append(event.text)
+            return blocks[0]
+        seen.model.append(event.text)
+        return "MODEL REPLY"
+
+    runner._handle_message_with_agent = turn
+    return seen
+
+
+def _actions(wired):
+    return [None if result is None else result["action"] for _text, result in wired.dispatch_results]
+
+
+def _busy_on(runner, adapter, mode, source, *, authority=False, adapter_busy=False):
+    """A running turn on ``source``'s session as the runner sees it; the base adapter's guard only if asked."""
+    runner._busy_input_mode = mode
+    runner._busy_text_mode = adapter._busy_text_mode = "queue" if mode == "queue" else "interrupt"
+    adapter._busy_text_debounce_seconds, adapter._busy_text_hard_cap_seconds = 0.05, 0.2
+    runner.session_authority = Authority() if authority else None
+    adapter.set_busy_session_handler(runner._handle_active_session_busy_message)
+    agent = RunningAgent()
+    state = runner._session_state(_key(runner, source))
+    state.turn.agent, state.turn.started_ts = agent, time.time()
+    if adapter_busy:
+        adapter._active_sessions[adapter._source_session_key(source)] = asyncio.Event()
+    return agent
+
+
+def _queued_on(runner, adapter, source):
+    key = _key(runner, source)
+    head = adapter._pending_messages.get(key)
+    return ([head] if head is not None else []) + list(runner._session_state(key).conversation.queued_events)
+
+
+@pytest.mark.parametrize("body", ["/", " / "])
+async def test_f1_idle_bare_slash_in_an_admitted_group_posts_nothing_and_takes_no_turn(wired, body):
+    wired.rosters[GROUP] = [OWNER, BOT, GUEST]
+    runner, adapter = _runner()
+    seen = _turn(runner)
+
+    reply = await bounded(runner._handle_message(_event(body, source=_source(chat=GROUP, chat_type="group"))))
+
+    assert reply is None, f"posted in the group: {reply!r}"
+    assert seen.vetoed == [] and seen.model == []
+    assert adapter.sent == [] and wired.ran == []
+    assert wired.roster_requests == []  # the adapter called it a group: no room API call
+    assert _actions(wired) == [SKIP]
+
+
+@pytest.mark.parametrize("body", ["/m", "/zz", "/newroom Trip", "/commands-matching m", "/commands_matching"])
+async def test_f1_idle_reserved_slash_forms_in_a_group_are_dropped_with_no_room_call(wired, body):
+    """Idle, the gateway would answer these itself (an unknown-command notice, or Utils' own handler, silent in a
+    group); Utils drops them at ingress instead, so nothing at all is posted and no handler runs."""
+    wired.rosters[GROUP] = [OWNER, BOT, GUEST]
+    runner, adapter = _runner()
+    seen = _turn(runner)
+
+    reply = await bounded(runner._handle_message(_event(body, source=_source(chat=GROUP, chat_type="group"))))
+
+    assert reply is None and adapter.sent == [] and wired.ran == []
+    assert seen.vetoed == [] and seen.model == []
+    assert wired.roster_requests == [] and _actions(wired) == [SKIP]
+
+
+@pytest.mark.parametrize("body", ["/", "!", "!m", "/m"])
+async def test_f1_idle_stale_dm_rejected_by_the_live_roster_posts_nothing_and_takes_no_turn(wired, body):
+    wired.rosters[STALE] = [OWNER, BOT, GUEST]
+    runner, adapter = _runner()
+    seen = _turn(runner)
+
+    reply = await bounded(runner._handle_message(_event(body, source=_source(chat=STALE, chat_type="dm"))))
+
+    assert reply is None, f"posted in the stale DM: {reply!r}"
+    assert seen.vetoed == [] and seen.model == []
+    assert adapter.sent == [] and wired.ran == []
+    assert f"/_matrix/client/v3/rooms/{STALE}/members" in wired.roster_requests  # the live roster decided
+    assert _actions(wired) == [SKIP]
+
+
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("chat", [GROUP, STALE])
+@pytest.mark.parametrize("body", ["/", "/m", "/newroom Trip", "/commands-matching", "/commands-matching m"])
+async def test_f2_gateway_busy_reserved_forms_outside_the_dm_are_dropped_not_queued_interrupted_or_vetoed(
+        wired, mode, chat, body):
+    """The gateway-busy lane (the runner's turn is running, the base adapter's guard is not held, so the message
+    reaches ``_handle_message`` and the ingress hook): nothing is interrupted, steered or queued, so no later turn
+    can veto it visibly or hand it to the model."""
+    wired.rosters[GROUP] = wired.rosters[STALE] = [OWNER, BOT, GUEST]
+    runner, adapter = _runner()
+    seen = _turn(runner)
+    source = _source(chat=chat, chat_type="group" if chat == GROUP else "dm")
+    agent = _busy_on(runner, adapter, mode, source)
+
+    reply = await bounded(runner._handle_message(_event(body, source=source)))
+
+    assert reply is None and adapter.sent == []
+    _nothing_fed(agent, runner)
+    assert agent.interrupted == [], "the running turn was interrupted"
+    assert _queued_on(runner, adapter, source) == [], "queued for a later (vetoed or modelled) turn"
+    assert seen.vetoed == [] and seen.model == [] and wired.ran == []
+    assert _actions(wired) == [SKIP]
+    if chat == GROUP:
+        assert wired.roster_requests == []
+
+
+@pytest.mark.xfail(strict=True, reason=(
+    "BLOCKED SEAM (pinned gateway): on the ADAPTER-busy lane the base adapter hands a busy /word to "
+    "GatewayRunner._handle_active_session_busy_message (gateway/run_busy.py), which interrupts/queues it with no "
+    "plugin hook; its replay (_run_agent_drain_pending -> _run_agent_queued_followup) reaches only pre_llm_call, "
+    "whose veto must carry a non-empty message that is delivered (_turn_without_loop). No supported plugin "
+    "interface can make that replay both silent and model-free in a group (see README under Queued commands)."))
+@pytest.mark.parametrize("body", ["/m", "/newroom Trip"])
+async def test_f2_blocked_adapter_busy_slash_word_in_a_group_is_neither_posted_nor_modelled(wired, body):
+    runner, adapter = _runner()
+    source = _source(chat=GROUP, chat_type="group")
+    _busy_on(runner, adapter, "queue", source, authority=True, adapter_busy=True)
+
+    await bounded(adapter.handle_message(_event(body, source=source)))
+    await _until(lambda: not adapter._background_tasks, "the busy handler")
+    queued = _queued_on(runner, adapter, source)
+    vetoed: list[str] = []
+    if queued:  # the replay: the gateway's own drain, then the next turn's pre_llm_call
+        from agent.turn_context import _collect_pre_llm_call_context
+
+        pending_event, pending = await bounded(runner._run_agent_drain_pending(
+            {"final_response": "done"}, adapter, source, _key(runner, source)))
+        turn = SimpleNamespace(session_id="sess-synthetic", model="synthetic-model", platform="matrix",
+                               _parent_session_id=None, _user_id=OWNER)
+        _collect_pre_llm_call_context(turn, effective_task_id="task", turn_id="turn", original_user_message=pending,
+                                      messages=[], conversation_history=[], blocks=vetoed)
+    assert queued == [] and vetoed == [] and adapter.sent == []
+
+
+@pytest.mark.parametrize("body", ["/m", "/newroom Trip", "/commands-matching"])
+async def test_f2_pinned_seam_fallback_the_group_replay_is_vetoed_and_never_reaches_the_model(wired, body):
+    """What the pinned gateway does on that lane today, with this plugin (the BLOCKED residual, pinned so a change is
+    seen): no hook runs, the word is queued as the next turn, and that turn's ``pre_llm_call`` veto ends it before
+    inference with the fixed notice. Fail closed: the raw command never reaches a model; the notice is posted."""
+    from agent.turn_context import _collect_pre_llm_call_context
+
+    runner, adapter = _runner()
+    source = _source(chat=GROUP, chat_type="group")
+    _busy_on(runner, adapter, "queue", source, authority=True, adapter_busy=True)
+
+    await bounded(adapter.handle_message(_event(body, source=source)))
+    await _until(lambda: not adapter._background_tasks, "the busy handler")
+
+    assert "pre_gateway_dispatch" not in wired.hooks  # the seam: no plugin hook on this lane
+    assert [queued.text for queued in _queued_on(runner, adapter, source)] == [body]
+    pending_event, pending = await bounded(runner._run_agent_drain_pending(
+        {"final_response": "done"}, adapter, source, _key(runner, source)))
+    next_message = await bounded(runner._prepare_profile_scoped_inbound_message_text(
+        event=pending_event, source=source, history=[], session_key=_key(runner, source)))
+    blocks: list[str] = []
+    turn = SimpleNamespace(session_id="sess-synthetic", model="synthetic-model", platform="matrix",
+                           _parent_session_id=None, _user_id=OWNER)
+    context = _collect_pre_llm_call_context(turn, effective_task_id="task", turn_id="turn",
+                                            original_user_message=next_message, messages=[], conversation_history=[],
+                                            blocks=blocks)
+    assert blocks in ([cd.QUEUED], [nr.QUEUED]) and context == ""  # vetoed: no inference request is made
+    assert wired.ran == [] and wired.roster_requests == []
+    _assert_no_turn(runner)
+
+
+async def test_f1_the_genuine_owner_bot_dm_still_works_on_every_lane(wired, monkeypatch):
+    """The allowlisted owner+bot DM (MAIN is on MATRIX_ALLOWED_ROOMS) with a Shared Chat policy naming another room:
+    idle listing, an exact plugin command, the gateway-busy /help, and a busy /newroom queued for its DM notice."""
+    monkeypatch.setattr(nr, "_load_config", lambda: SHARED_CHAT_CONFIG, raising=False)
+    runner, adapter = _runner()
+    seen = _turn(runner)
+
+    assert (await bounded(runner._handle_message(_event("/")))).startswith("Commands you can use here (")
+    assert (await bounded(runner._handle_message(_event("!m")))).startswith("Commands starting with `!m`")
+    assert await bounded(runner._handle_message(_event("/newroom Trip"))) == "RAN newroom Trip"
+    assert wired.ran == [("newroom", "Trip")] and seen.model == [] and seen.vetoed == []
+
+    help_text = await _builtin(runner, "help")
+    agent = _busy_on(runner, adapter, "queue", _source())
+    assert await bounded(runner._handle_message(_event("/m"))) == help_text
+    await bounded(runner._handle_message(_event("/newroom Later")))
+    assert [queued.text for queued in _queued_on(runner, adapter, _source())] == ["/newroom Later"]  # unchanged
+    _nothing_fed(agent, runner)
+    assert SKIP not in _actions(wired)
+
+
+async def _group_outcome(wired, monkeypatch, body, *, hooked, mode=None):
+    if not hooked:
+        monkeypatch.setattr(wired, "pre_gateway_dispatch", lambda **kwargs: None)
+    runner, adapter = _runner()
+    seen = _turn(runner)
+    source = _source(chat=GROUP, chat_type="group")
+    agent = _busy_on(runner, adapter, mode, source) if mode else None
+    reply = await bounded(runner._handle_message(_event(body, source=source)))
+    return (reply, seen.model, seen.vetoed, list(wired.ran), [q.text for q in _queued_on(runner, adapter, source)],
+            agent.steered if agent else None, agent.interrupted if agent else None)
+
+
+GROUP_TRAFFIC = [(None, body) for body in ("hello", "/help", "!help", "/mood", "!mood", "/m foo", "!m", "!",
+                                            "!m foo", "!wow", "what about /m?", "/version")] + [
+    (mode, body) for mode in MODES for body in ("hello", "!m", "!", "!m foo", "/m foo", "/help", "/mood")]
+
+
+@pytest.mark.parametrize(("mode", "body"), GROUP_TRAFFIC)
+async def test_f1_ordinary_group_chat_and_valid_commands_are_exactly_the_gateway_default(wired, monkeypatch, mode,
+                                                                                        body):
+    """Utils' early hook changes nothing for ordinary group traffic: plain text, ``!`` words (chat text in a group,
+    as the adapter itself treats unknown ``!`` words), built-ins and other plugins' commands, idle and busy (the
+    gateway-busy lane, where the hook runs)."""
+    wired.rosters[GROUP] = [OWNER, BOT, GUEST]
+    with_hook = await _group_outcome(wired, monkeypatch, body, hooked=True, mode=mode)
+    results = list(wired.dispatch_results)
+    wired.ran.clear()
+    without_hook = await _group_outcome(wired, monkeypatch, body, hooked=False, mode=mode)
+    assert with_hook == without_hook
+    assert all(result is None for _text, result in results)
+    assert wired.roster_requests == []
+
+
+class SharedChat:
+    """Matrix Shared Chat's documented hook contract (inputs/shared-chat/README.md): in a configured room every
+    message is consumed in ``pre_gateway_dispatch`` (its own notices go out through the adapter); elsewhere the
+    event is returned untouched. Recorded, never real."""
+
+    def __init__(self, rooms):
+        self.rooms, self.handled = set(rooms), []
+
+    async def __call__(self, event=None, gateway=None, **_kwargs):
+        if event.source.chat_id in self.rooms:
+            self.handled.append(event.text)
+            return {"action": "skip", "reason": "matrix-shared-chat"}
+        return None
+
+
+def _two_hooks(wired, monkeypatch, order, shared):
+    """Both plugins' ``pre_gateway_dispatch`` in registration ``order``: the gateway takes the first skip/rewrite."""
+    import hermes_cli.lifecycle as lifecycle
+    import hermes_cli.plugins as plugins
+
+    async def ainvoke(name, **kwargs):
+        if name != "pre_gateway_dispatch":
+            return wired.invoke(name, **kwargs)
+        wired.hooks.append(name)
+        results = []
+        for plugin in order:
+            result = await (wired.pre_gateway_dispatch(**kwargs) if plugin == "utils" else shared(**kwargs))
+            if result is not None:
+                results.append(result)
+        return results
+
+    monkeypatch.setattr(plugins, "ainvoke_hook", ainvoke)
+    monkeypatch.setattr(lifecycle, "ainvoke_hook", ainvoke)
+
+
+@pytest.mark.parametrize("order", [("utils", "shared"), ("shared", "utils")])
+@pytest.mark.parametrize("chat_type", ["dm", "group"])  # "dm": the guests left, so the adapter now calls it a DM
+@pytest.mark.parametrize("body", ["!", "/", "!m", "/m", "/newroom Trip", "/commands-matching", "/freebusy", "hello"])
+async def test_f3_a_guest_empty_shared_chat_room_is_shared_chats_in_either_hook_order(wired, monkeypatch, order,
+                                                                                      chat_type, body):
+    monkeypatch.setattr(nr, "_load_config", lambda: SHARED_CHAT_CONFIG, raising=False)
+    wired.rosters[SHARED] = [OWNER, BOT]  # the live roster is exactly owner + bot now: it would pass the pair check
+    shared = SharedChat([SHARED])
+    _two_hooks(wired, monkeypatch, order, shared)
+    runner, adapter = _runner()
+    seen = _turn(runner)
+
+    reply = await bounded(runner._handle_message(_event(body, source=_source(chat=SHARED, chat_type=chat_type))))
+
+    assert reply is None and adapter.sent == []
+    assert shared.handled == [_event(body).text], "Shared Chat's own handling was pre-empted"
+    assert all(result is None for _text, result in wired.dispatch_results)  # Utils never rewrote or dropped it
+    assert wired.roster_requests == [] and wired.ran == []  # Utils made no room call and ran nothing
+    assert seen.model == [] and seen.vetoed == []
+
+
+async def test_f3_the_listing_typed_by_name_in_a_guest_empty_shared_chat_room_says_nothing(wired, monkeypatch):
+    monkeypatch.setattr(nr, "_load_config", lambda: SHARED_CHAT_CONFIG, raising=False)
+    wired.rosters[SHARED] = [OWNER, BOT]
+    runner, _adapter = _runner()
+    await bounded(runner._handle_message(_event("!")))  # binds the gateway (a listing in the owner's real DM)
+    wired.roster_requests.clear()
+    for spelling in ("/commands-matching", "/commands_matching m"):
+        assert await bounded(runner._handle_message(_event(spelling, source=_source(chat=SHARED)))) is None
+    assert wired.roster_requests == []
+    _assert_no_turn(runner)
+
+
+# ── release review, reviewer A (nuisance): an attachment whose caption is a literal slash ───────────────────────
+# Reproduced through the pinned pieces: the Matrix adapter puts a media event's caption in ``event.text``; Utils'
+# ingress hook leaves media events alone (never a drop, never a rewrite); the gateway dispatches the caption only if
+# its command word is known, so an empty command word (``/``) becomes a model turn; ``_prepare_inbound_message_text``
+# builds that turn's text (document note + caption, or the bare caption when images go natively to a vision model);
+# and ``pre_llm_call`` sees only that text, with no media, room or lane field.
+
+def _media_event(tmp_path, caption, kind, source):
+    from gateway.platforms.event import MessageEvent, MessageType
+
+    name, mime, mtype = {"document": ("notes.pdf", "application/pdf", MessageType.DOCUMENT),
+                         "image": ("photo.png", "image/png", MessageType.PHOTO)}[kind]
+    path = tmp_path / name
+    path.write_bytes(b"%PDF-1.4 synthetic" if kind == "document" else b"\x89PNG\r\n\x1a\nsynthetic")
+    return MessageEvent(text=caption, message_type=mtype, source=source, message_id="$media",
+                        media_urls=[str(path)], media_types=[mime], media_filenames=[name])
+
+
+def _prepared_turn(runner):
+    """The model turn as the pinned gateway prepares it (attachment notes included), up to inference."""
+    seen = SimpleNamespace(model=[], vetoed=[])
+
+    async def turn(event, source, quick_key, _generation):
+        from agent.turn_context import _collect_pre_llm_call_context
+
+        text = await runner._prepare_inbound_message_text(event=event, source=source, history=[],
+                                                          session_key=quick_key)
+        blocks: list[str] = []
+        agent = SimpleNamespace(session_id="sess-synthetic", model="synthetic-model", platform="matrix",
+                                _parent_session_id=None, _user_id=source.user_id)
+        _collect_pre_llm_call_context(agent, effective_task_id="task", turn_id="turn", original_user_message=text,
+                                      messages=[], conversation_history=[], blocks=blocks)
+        (seen.vetoed if blocks else seen.model).append(text)
+        return blocks[0] if blocks else "MODEL REPLY"
+
+    runner._handle_message_with_agent = turn
+    return seen
+
+
+def _media_runner(monkeypatch):
+    runner, adapter = _runner()
+    monkeypatch.setattr(runner, "_decide_image_input_mode", lambda **_kw: "native", raising=False)
+    return runner, adapter, _prepared_turn(runner)
+
+
+@pytest.mark.parametrize("kind", ["document", "image"])
+@pytest.mark.parametrize("where", ["dm", "group"])
+@pytest.mark.parametrize("caption", ["", "look at this", "what about /m?", "see a/b and /tmp", "!m", "/ is a slash"])
+async def test_reviewer_a_ordinary_attachment_chat_reaches_the_model_untouched(wired, monkeypatch, tmp_path, kind,
+                                                                               where, caption):
+    wired.rosters[GROUP] = [OWNER, BOT, GUEST]
+    runner, adapter, seen = _media_runner(monkeypatch)
+    source = _source() if where == "dm" else _source(chat=GROUP, chat_type="group")
+    reply = await bounded(runner._handle_message(_media_event(tmp_path, caption, kind, source)))
+    assert reply == "MODEL REPLY" and seen.vetoed == [] and len(seen.model) == 1
+    assert seen.model[0].endswith(caption)  # the caption reaches the model as written, after any attachment note
+    assert wired.ran == [] and adapter.sent == []
+    assert all(result is None for _text, result in wired.dispatch_results)  # the hook never touches media
+    assert wired.roster_requests == []  # and makes no room call for it
+
+
+@pytest.mark.parametrize("kind", ["document", "image"])
+@pytest.mark.parametrize("where", ["dm", "group"])
+@pytest.mark.parametrize("caption", ["/", " / ", "[x] /"])  # "[x] " has the shape of a sender attribution prefix
+async def test_reviewer_a_known_limit_a_bare_slash_caption_is_withheld_by_the_room_blind_veto(
+        wired, monkeypatch, tmp_path, kind, where, caption):
+    """KNOWN LIMIT (documented, README "Queued commands"): the turn's text is exactly what a busy-queued ``/`` turn
+    carries (the bare caption for a natively routed image; a bracketed note then ``/`` for a file, which is also
+    the shape of a reply-context prefix), and ``pre_llm_call`` has no media field to tell them apart. Telling them
+    apart elsewhere (an ingress allowance) could let a merged busy-queued command through to the model, so the
+    fail-closed veto stays: the fixed notice, no model, nothing run, the caption never echoed."""
+    wired.rosters[GROUP] = [OWNER, BOT, GUEST]
+    runner, adapter, seen = _media_runner(monkeypatch)
+    source = _source() if where == "dm" else _source(chat=GROUP, chat_type="group")
+    reply = await bounded(runner._handle_message(_media_event(tmp_path, caption, kind, source)))
+    assert reply == cd.QUEUED and seen.model == [] and len(seen.vetoed) == 1
+    assert wired.ran == [] and adapter.sent == []
+    assert all(result is None for _text, result in wired.dispatch_results)
+
+
+
+@pytest.mark.parametrize(("queued", "outcome"), [("/newroom Trip", nr.QUEUED), ("!newroom Trip", nr.QUEUED),
+                                                 ("/", "MODEL REPLY"), ("/m", "MODEL REPLY")])
+async def test_reviewer_a_why_media_cannot_be_exempted_a_queued_command_and_a_later_attachment_merge(
+        wired, monkeypatch, tmp_path, queued, outcome):
+    """The pinned merge (``merge_pending_message_event``): an attachment arriving while a busy-queued command waits
+    is absorbed into it, and the one turn that follows is a PHOTO event with media whose text starts with the
+    command. An exemption for attachment turns would therefore hand a queued ``/newroom`` to the model; the veto
+    withholds it. (A merged discovery word is "the word plus a caption", i.e. text with arguments, which Utils has
+    never treated as its own; it reaches the model as text, nothing is listed or run. Pinned here, not changed.)"""
+    from gateway.platforms.base import merge_pending_message_event
+    from gateway.platforms.event import MessageType
+
+    runner, adapter, seen = _media_runner(monkeypatch)
+    pending = {"k": _event(queued)}
+    merge_pending_message_event(pending, "k", _media_event(tmp_path, "holiday", "image", _source()))
+    merged = pending["k"]
+    assert merged.message_type == MessageType.PHOTO and merged.media_urls
+    assert merged.text.startswith(queued.replace("!", "/", 1).strip() or "/")
+    reply = await bounded(runner._handle_message_with_agent(merged, _source(), _key(runner), 0))
+    assert reply == outcome and wired.ran == []
+    assert (seen.model == []) == (outcome != "MODEL REPLY")
+
+
+# ── release review, reviewer B: an unknown Shared Chat opt-in, or a configured Shared Chat that is not loaded ──────
+# Fail-closed exclusion stays: Utils stands aside (no rewrite, no drop, no room request, no Utils reply). What the
+# owner then sees is the pinned gateway's stock routing, plus Utils' fixed turn veto; pinned here so it is exact.
+
+_SC_SETTINGS = SHARED_CHAT_CONFIG["plugins"]["entries"]["matrix-shared-chat"]["settings"]
+OPT_IN_CASES = {
+    # the opt-in cannot be told: Utils is unavailable everywhere, even in the owner's genuine DM
+    "unknown-unreadable": (lambda: (_ for _ in ()).throw(OSError("synthetic")), MAIN, "dm"),
+    "unknown-policy-not-a-mapping": (lambda: {"plugins": {"entries": {"matrix-shared-chat": {
+        "settings": {"policy": ["synthetic"]}}}}}, MAIN, "dm"),
+    "unknown-rooms-not-a-mapping": (lambda: {"plugins": {"entries": {"matrix-shared-chat": {
+        "settings": {"policy": {"rooms": "synthetic"}}}}}}, MAIN, "dm"),
+    # configured but not loaded (disabled): its room is still Shared Chat's, whatever the adapter calls it
+    "disabled-group": (lambda: {"plugins": {"enabled": [], "entries": {"matrix-shared-chat": {
+        "enabled": False, "settings": _SC_SETTINGS}}}}, SHARED, "group"),
+    "disabled-guest-empty-dm": (lambda: {"plugins": {"enabled": [], "entries": {"matrix-shared-chat": {
+        "enabled": False, "settings": _SC_SETTINGS}}}}, SHARED, "dm"),
+}
+SECRET = "Secret Title"
+IDLE_ROUTING = {
+    "/": "veto",  # a model turn the fixed veto withholds: the generic notice (cd.QUEUED), no inference
+    "/m": "unknown",  # the gateway's stock unknown-command reply (it names the typed word only)
+    "!": "model", "!m": "model", "hello": "model",  # plain text, as anywhere Utils is not active
+    f"/newroom {SECRET}": "silent", f"!newroom {SECRET}": "silent",  # Utils' own handler: silent, no request
+    "/commands-matching m": "silent",  # the listing: silent, no request
+}
+
+
+def _opt_in(wired, monkeypatch, tmp_path, case):
+    load, room, chat_type = OPT_IN_CASES[case]
+    monkeypatch.setattr(nr, "_load_config", load, raising=False)
+    wired.rosters[SHARED] = [OWNER, BOT]  # a live roster that would pass the owner+bot check: never asked
+    wired.table[nr.COMMAND]["handler"] = nr.NewRoomCommand(lambda: tmp_path / "newroom.db")  # the real handler
+    return _source(chat=room, chat_type=chat_type)
+
+
+def _nothing_of_utils(wired, adapter, tmp_path, reply):
+    assert all(result is None for _text, result in wired.dispatch_results)  # no rewrite, no drop
+    assert wired.roster_requests == [] and wired.ran == []  # no homeserver request at all, no other handler
+    assert not (tmp_path / "newroom.db").exists()  # no /newroom ledger row: nothing claimed or created
+    assert adapter.sent == [] and SECRET not in repr(reply)  # nothing of the owner's text is echoed back
+
+
+@pytest.mark.parametrize("body", list(IDLE_ROUTING))
+@pytest.mark.parametrize("case", list(OPT_IN_CASES))
+async def test_reviewer_b_idle_routing_with_an_unknown_or_unloaded_shared_chat_opt_in(wired, monkeypatch, tmp_path,
+                                                                                      case, body):
+    source = _opt_in(wired, monkeypatch, tmp_path, case)
+    runner, adapter = _runner()
+    seen = _turn(runner)
+    reply = await bounded(runner._handle_message(_event(body, source=source)))
+    route = IDLE_ROUTING[body]
+    if route == "veto":
+        assert reply == cd.QUEUED and seen.vetoed == [body] and seen.model == []
+    elif route == "unknown":
+        assert reply.startswith("Unknown command `/m`") and seen.model == seen.vetoed == []
+    elif route == "model":
+        assert reply == "MODEL REPLY" and seen.model == [body] and seen.vetoed == []
+    else:
+        assert reply is None and seen.model == seen.vetoed == []
+    _nothing_of_utils(wired, adapter, tmp_path, reply)
+
+
+@pytest.mark.parametrize("body", list(IDLE_ROUTING))
+@pytest.mark.parametrize("case", list(OPT_IN_CASES))
+async def test_reviewer_b_busy_routing_is_the_stock_interrupt_and_its_replay_is_vetoed(wired, monkeypatch, tmp_path,
+                                                                                       case, body):
+    """Gateway-busy lane, default (interrupt) mode: slash words get the stock interrupt, whose message the gateway
+    re-queues as the next turn, which the fixed veto withholds (``/newroom`` and discovery forms); text is
+    redirected into the running turn as ordinary text. Nothing of Utils runs or is requested."""
+    source = _opt_in(wired, monkeypatch, tmp_path, case)
+    runner, adapter = _runner()
+    seen = _turn(runner)
+    agent = _busy_on(runner, adapter, "interrupt", source)
+    reply = await bounded(runner._handle_message(_event(body, source=source)))
+    text = _event(body).text
+    assert reply is None and seen.model == seen.vetoed == []
+    if text.startswith("/"):
+        assert agent.interrupted == [text] and agent.redirected == agent.steered == []
+        replay = nr.queued_command_block(text, "matrix") or cd.queued_discovery_block(text, "matrix")
+        assert replay is not None and replay["message"] in {nr.QUEUED, cd.QUEUED}  # the re-queued turn: withheld
+    else:
+        assert agent.interrupted == [] and len(agent.redirected) == 1 and agent.redirected[0].endswith("\n\n" + text)
+    _nothing_of_utils(wired, adapter, tmp_path, reply)

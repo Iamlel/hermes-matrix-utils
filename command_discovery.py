@@ -1,29 +1,39 @@
-"""Matrix command discovery: a bare ``/`` (or ``!``) lists the commands the sender may run here, and ``/m`` (or
-``!m``) lists those starting with ``m``. Nothing is ever run from a listing, not even a single match, and no model
-turn is taken. An exact command name always keeps its own meaning.
+"""Matrix command discovery: a bare ``/`` (or ``!``) lists the commands the owner may run, and ``/m`` (or ``!m``)
+lists those starting with ``m``. Nothing is ever run from a listing, not even a single match, and no model turn is
+taken. An exact command name always keeps its own meaning.
+
+Only in the owner's DM with this bot: the hook and the listing act only for exactly the configured owner, in a room
+the adapter classified as a DM, that is not an explicit Shared Chat room, and whose live roster is exactly the owner
+and this bot (``owner_dm_verified``). In a Shared Chat room (or while that opt-in is unknown) the hook returns before
+any request, whatever the hook order. Elsewhere it never rewrites: it drops (``skip``) only Utils' reserved forms that
+would otherwise become a model turn, be queued for one, or be answered (see ``pre_gateway_dispatch``), with no room
+API call for a room the adapter calls a group; and a listing typed by name says nothing.
 
 How it fits the gateway (plugin extension points only; one optional gateway seam for the busy command lane):
 
-* ``pre_gateway_dispatch`` (before auth, rewrite only, never a reply) turns exactly ``/``, ``/<letters>``, ``!`` or
-  ``!<letters>`` that is not an exact command into ``/commands-matching <letters>``. It leaves the message alone when
-  the sender is not authorized (the gateway then drops it, with no reply) and when a pending reply prompt would take
+* ``pre_gateway_dispatch`` (before auth, never a reply) turns exactly ``/``, ``/<letters>``, ``!`` or
+  ``!<letters>`` that is not an exact command into ``/commands-matching <letters>`` in the owner's verified DM, and
+  drops Utils' reserved forms outside it. It leaves the message alone when the sender is not authorized (the gateway
+  then drops it, with no reply) and when a pending reply prompt would take
   it as its answer (``/update``, clarify, slash-confirm: ``!always`` / ``!cancel`` style answers keep their meaning;
   anything a prompt would not take is still a discovery request). A sender the slash-access policy does not let run
   the listing gets the built-in ``/help`` (always allowed) instead.
 * ``/commands-matching`` is a plugin command: the idle gateway dispatches it before any model turn, and it replies with
   the permitted commands. Built-ins are filtered by the gateway's own slash-access policy, plugin commands by the same
-  policy (and ``/newroom`` by its own owner-and-main-room scope), skills by the platform's enabled set and, like the
+  policy (and ``/newroom`` by its own owner scope), skills by the platform's enabled set and, like the
   gateway's own ``/help``, only for senders the policy treats as admins (everyone when gating is off).
 * While a turn is running the gateway does not dispatch plugin commands, and it would feed text-type input into the
   running turn (steer / redirect). So a busy ``!`` or ``!m`` is rewritten to the built-in ``/help`` instead, which
   the busy lane dispatches deterministically and every sender may run (Hermes' own permission-filtered catalog,
   without plugin commands or the prefix filter). A bare ``/`` has an empty command word, so it takes that text lane
   too.
-* A busy ``/m`` (or a typed ``/commands-matching``) takes the busy command lane. On the pinned gateway no plugin hook
-  runs there: the gateway interrupts the running reply (default busy mode), queues the text as the next turn, and
-  ``queued_discovery_block`` vetoes that turn in ``pre_llm_call`` (no inference; a withheld row is recorded). With an
-  optional gateway busy-lane seam, the busy lane offers it to this
-  hook first, so it gets ``/help`` too and nothing is interrupted, queued or recorded.
+* A busy ``/m`` (or a typed ``/commands-matching``) that reaches the gateway while the base adapter's guard is free
+  (the gateway-busy lane) passes this hook: ``/help`` in the verified DM, dropped elsewhere. On the adapter-busy lane
+  the base adapter hands it to the gateway's busy handler, where the pinned gateway runs no plugin hook: it
+  interrupts the running reply (default busy mode), queues the text as the next turn, and ``queued_discovery_block``
+  vetoes that turn in ``pre_llm_call`` (no inference; a withheld row is recorded; the fixed notice is posted, in a
+  group too: a known seam, see README "Queued commands"). With an optional gateway busy-lane seam, the busy lane
+  offers it to this hook first, so nothing is interrupted, queued or recorded.
 """
 
 from __future__ import annotations
@@ -47,12 +57,62 @@ USAGE = f"Usage: /{LISTING} [letters]"
 NOT_PERMITTED = "Send `{sign}help` for the commands you can use here."
 NOT_HERE = "Command listing is only available in Matrix here; send /help."
 QUEUED = "I was busy when that arrived, so nothing was listed or run. Send it again now that I've finished."
+SKIP_REASON = "matrix-utils: not the owner's verified DM"
 _TOKEN = r"[A-Za-z0-9_-]{0,64}"
 _BARE = re.compile(rf"\s*[/!]({_TOKEN})\s*")
 _ARGS = re.compile(rf"\s*({_TOKEN})\s*")
 _LISTING_TEXT = re.compile(rf"\s*[/!]{LISTING.replace('-', '[-_]')}(?=\s|$)", re.IGNORECASE)  # the gateway accepts _
 
 _gateway: weakref.ref[Any] | None = None  # the running GatewayRunner, as handed to pre_gateway_dispatch
+VERIFY_BUDGET_S = 10.0  # the read-only DM check (whoami + the room's live roster), all requests included
+
+
+def _matrix_rooms(scope: Any) -> Any:
+    """The bot's own read-only Client-Server session for the DM check (a seam for offline tests)."""
+    from .newroom import MatrixRooms
+
+    return MatrixRooms(scope)
+
+
+def _dm_source_scope(source: Any) -> Any:
+    """The owner scope when ``source`` is the configured owner, native Matrix, in a room the adapter classified
+    ``dm`` (no request; the room may still be a Shared Chat room or a stale DM). Else None."""
+    from agent.secret_scope import get_secret
+
+    from .newroom import is_owner_dm_source, scope_from
+
+    scope = scope_from(get_secret)
+    return scope if scope is not None and is_owner_dm_source(source, scope.owner) else None
+
+
+def _owner_dm_scope(source: Any) -> Any:
+    """The owner scope when ``source`` is, by everything known without a request, the owner's DM with this bot:
+    ``_dm_source_scope``, and not an explicit Shared Chat room (nor any room while that opt-in is unknown). Else
+    None."""
+    from .newroom import shared_chat_room
+
+    scope = _dm_source_scope(source)
+    return scope if scope is not None and not shared_chat_room(getattr(source, "chat_id", None)) else None
+
+
+async def owner_dm_verified(source: Any) -> bool:
+    """Whether ``source`` is the owner's DM with this bot right now: the cheap checks above, then the homeserver's
+    live roster (exactly the owner and this bot, nobody else joined, invited or knocking). Any doubt: False."""
+    try:
+        scope = _owner_dm_scope(source)
+        if scope is None:
+            return False
+        from .newroom import verified_owner_dm
+
+        rooms = _matrix_rooms(scope)
+        try:
+            async with asyncio.timeout(VERIFY_BUDGET_S):
+                return await verified_owner_dm(rooms, scope, source.chat_id) is not None
+        finally:
+            await rooms.client.aclose()
+    except Exception:  # noqa: BLE001 - an unreadable roster is not a DM
+        logger.debug("matrix-utils discovery: DM check failed", exc_info=True)
+        return False
 
 
 def discovery_token(text: Any) -> str | None:
@@ -120,9 +180,31 @@ def _reply_prompt_takes(gateway: Any, key: str, event: Any) -> bool:
     return False
 
 
+def _utils_command(text: Any) -> bool:
+    """Utils' own slash commands, with or without arguments: ``/newroom …`` and ``/commands-matching …`` (either
+    spelling the gateway accepts)."""
+    from .newroom import _COMMAND_TEXT
+
+    return (isinstance(text, str) and text.lstrip().startswith("/")
+            and bool(_COMMAND_TEXT.match(text) or _LISTING_TEXT.match(text)))
+
+
+def _skip() -> dict[str, str]:
+    return {"action": "skip", "reason": SKIP_REASON}
+
+
 async def pre_gateway_dispatch(event: Any = None, gateway: Any = None, **_kwargs: Any) -> dict[str, str] | None:
-    """Rewrite a discovery request (Matrix only, text only, authorized sender, no pending prompt); never replies, and
-    leaves everything else alone."""
+    """In the owner's verified DM, rewrite a discovery request; outside it, drop (``skip``: no reply, no turn)
+    exactly Utils' reserved forms that would otherwise become a model turn, be queued for one, or be answered.
+    Never replies; leaves everything else (and anything in a Shared Chat room) alone.
+
+    Reserved forms (Matrix text, gateway control allowed, no attachment), for a sender the gateway authorizes and
+    no pending prompt would take: a ``/`` or ``/<letters>`` discovery request that is no exact command, and Utils'
+    own ``/newroom …`` and ``/commands-matching …``; plus ``!`` and ``!<letters>`` only from the owner in a room the
+    adapter classified as a DM (there it is Utils' DM syntax; in a group an unknown ``!`` word is chat text, as the
+    adapter itself treats it). Outside the verified DM a reserved form is dropped; Utils' own commands only while a
+    turn runs in the owner's adapter-DM (idle, the gateway dispatches them to Utils' handler, which verifies the DM
+    itself and is silent elsewhere). A room the adapter calls a group gets no room API call."""
     global _gateway
     if gateway is not None:
         _gateway = weakref.ref(gateway)  # every message passes here first, so a typed /commands-matching finds it too
@@ -132,14 +214,33 @@ async def pre_gateway_dispatch(event: Any = None, gateway: Any = None, **_kwargs
                 or getattr(event, "internal", False) or getattr(event, "allow_gateway_control", True) is not True
                 or getattr(event, "media_urls", None) or getattr(event, "media_types", None)):
             return None
-        token = discovery_token(getattr(event, "text", None))
-        if token is None or not gateway._is_user_authorized_for_source(source):
-            return None  # not a request, or a sender the gateway will drop: no work, no rewrite
+        text = getattr(event, "text", None)
+        token, command = discovery_token(text), _utils_command(text)
+        if token is None and not command:
+            return None  # ordinary input, or another command with arguments: untouched, no work at all
+        slash = text.lstrip().startswith("/")
+        dm_scope = _dm_source_scope(source)  # the owner in a room the adapter calls a DM (no request)
+        if not slash and dm_scope is None:
+            return None  # a "!" word in a group or from another sender: chat text, Utils stays out
+        from .newroom import shared_chat_room
+
+        if await asyncio.to_thread(shared_chat_room, getattr(source, "chat_id", None)):
+            return None  # Shared Chat's room (or its opt-in is unknown): never Utils', whatever the hook order
+        if not gateway._is_user_authorized_for_source(source):
+            return None  # a sender the gateway will drop: no work, no rewrite
         key = gateway._session_key_for_source(source)
         if _reply_prompt_takes(gateway, key, event):
             return None  # the pending prompt's answer, not a discovery request
+        if command:
+            if dm_scope is None:
+                return _skip()  # Utils' own command outside an owner DM: never Utils', never a turn
+            if not gateway._is_session_running(key):
+                return None  # dispatched now: Utils' own handler verifies the DM and is silent if it is not one
+            return None if await owner_dm_verified(source) else _skip()  # verified: queued, its turn's veto tells
         if await asyncio.to_thread(is_exact_command, token, gateway):  # skill scans stay off the event loop
             return None
+        if dm_scope is None or not await owner_dm_verified(source):
+            return _skip()  # a group, another sender, a stale DM the live roster refutes, or an unknown roster
         if gateway._is_session_running(key):
             return {"action": "rewrite", "text": f"/{BUILTIN_CATALOG}"}  # dispatched by the busy lane, never steered
         from gateway.slash_access import policy_for_runner_source
@@ -180,17 +281,12 @@ def _clean(text: Any) -> str:
 
 
 def _newroom_allowed(source: Any) -> bool:
-    """/newroom is listed only where it would act: the configured owner, in the configured main room."""
+    """/newroom is listed only where it would act: the owner's DM with this bot (thread or not). The listing that
+    calls this has already confirmed the DM on the homeserver."""
     try:
-        from agent.secret_scope import get_secret
-
-        from .newroom import scope_from
-
-        scope = scope_from(get_secret)
+        return _owner_dm_scope(source) is not None
     except Exception:
         return False
-    return (scope is not None and getattr(source, "user_id", None) == scope.owner
-            and getattr(source, "chat_id", None) == scope.main_room and not getattr(source, "thread_id", None))
 
 
 def permitted_commands(gateway: Any, source: Any) -> list[tuple[str, str, str]]:
@@ -233,9 +329,16 @@ def permitted_commands(gateway: Any, source: Any) -> list[tuple[str, str, str]]:
 
 
 class ListingCommand:
-    """The ``/commands-matching [letters]`` handler: lists, never runs."""
+    """The ``/commands-matching [letters]`` handler: lists, never runs. On Matrix it answers only in the owner's
+    verified DM with this bot; anywhere else (a group, a Shared Chat room, a stale DM, another sender) it says
+    nothing."""
 
-    def __call__(self, raw_args: str = "", *, source: Any = None, **_context: Any) -> str:
+    async def __call__(self, raw_args: str = "", *, source: Any = None, **_context: Any) -> str | None:
+        if _platform(getattr(source, "platform", None)) != "matrix":
+            return NOT_HERE  # registered for the profile, scoped to Matrix (CLI and Telegram keep /help)
+        if not await owner_dm_verified(source):
+            logger.info("matrix-utils discovery outcome=not-owner-dm")
+            return None
         try:
             return self._list(raw_args, source)
         except Exception as exc:  # noqa: BLE001 - a listing failure is a reply, never a fall-through to a model turn
@@ -243,8 +346,6 @@ class ListingCommand:
             return UNAVAILABLE
 
     def _list(self, raw_args: str, source: Any) -> str:
-        if _platform(getattr(source, "platform", None)) != "matrix":
-            return NOT_HERE  # registered for the profile, scoped to Matrix (CLI and Telegram keep /help)
         gateway = _gateway() if _gateway is not None else None
         if gateway is None:
             return UNAVAILABLE  # fail closed: without the gateway's policy nothing is known to be permitted
