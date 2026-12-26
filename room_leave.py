@@ -568,6 +568,81 @@ def runner_cleanup(runner: Any, key: str) -> bool:
     return _runner_cleanup_detailed(runner, key)[0]
 
 
+def _capture_secret_scope() -> tuple[dict[str, str] | None, str | None]:
+    """Snapshot the active profile secret scope (and its stamped ``profile_home``), if one is installed.
+
+    Called from ``LeaveWatcher.factory`` while ``adapter.connect()`` holds the profile scope under multiplexing;
+    later Matrix sync-loop callbacks run with no scope installed. Returns ``(None, None)`` when no scope is active
+    (stock Hermes without multiplexing, or an unscoped wiring call) or when ``agent.secret_scope`` lacks the
+    accessors."""
+    try:
+        from agent import secret_scope as _ss
+    except ImportError:
+        return None, None
+    get_current = getattr(_ss, "current_secret_scope", None)
+    if not callable(get_current):
+        return None, None
+    mapping = get_current()
+    if mapping is None:
+        return None, None
+    get_home = getattr(_ss, "current_secret_scope_home", None)
+    profile_home = get_home() if callable(get_home) else None
+    return dict(mapping), profile_home
+
+
+def _is_secondary_adapter(adapter: Any) -> bool:
+    """True when ``adapter`` explicitly declares a non-default owning multiplex profile."""
+    owner = getattr(adapter, "_owner_profile", None)
+    return isinstance(owner, str) and bool(owner.strip()) and owner.strip() != "default"
+
+
+@contextlib.contextmanager
+def _with_secret_scope(secrets: Mapping[str, str] | None, profile_home: str | None = None, *,
+                       allow_launch_body: bool = True):
+    """Install a captured profile secret scope around a native-handler run and always reset it on exit (normal
+    return, exception, or cancellation). When no scope was captured on a primary (default-profile) adapter, enter
+    ``tui_gateway.launch_profile_policy.launch_body()`` if available (matching how core wraps primary-adapter
+    messages); a secondary adapter without a captured scope never falls back to the launch profile."""
+    if secrets is None:
+        if not allow_launch_body:
+            yield
+            return
+        try:
+            from tui_gateway.launch_profile_policy import launch_body
+        except ImportError:
+            yield
+            return
+        if not callable(launch_body):
+            yield
+            return
+        with launch_body():
+            yield
+        return
+    from agent import secret_scope as _ss
+
+    set_scope = getattr(_ss, "set_secret_scope", None)
+    reset_scope = getattr(_ss, "reset_secret_scope", None)
+    if not callable(set_scope) or not callable(reset_scope):
+        yield
+        return
+    try:
+        token = set_scope(secrets, profile_home=profile_home)
+    except TypeError:
+        token = set_scope(secrets)
+    try:
+        yield
+    finally:
+        reset_scope(token)
+
+
+def _is_unscoped_secret_error(exc: BaseException) -> bool:
+    try:
+        from agent.secret_scope import UnscopedSecretError
+    except ImportError:
+        return False
+    return isinstance(exc, UnscopedSecretError)
+
+
 class LeaveWatcher:
     """The ``register_platform_handler("matrix", ...)`` factory and the per-departure decision."""
 
@@ -593,12 +668,14 @@ class LeaveWatcher:
         from mautrix.types import EventType
 
         wired_at = self._clock()
+        secret_scope, secret_scope_home = _capture_secret_scope()
 
         async def on_member(event: Any) -> None:
             raw = event.serialize() if hasattr(event, "serialize") else event
             if not isinstance(raw, Mapping) or _membership(raw.get("content")) != "leave":
                 return  # the common case (joins, invites, profile changes): no task at all
-            task = asyncio.create_task(self.handle(raw, adapter, wired_at=wired_at))
+            task = asyncio.create_task(self.handle(raw, adapter, wired_at=wired_at, secret_scope=secret_scope,
+                                                   secret_scope_home=secret_scope_home))
             self._tasks.add(task)
             task.add_done_callback(self._tasks.discard)
 
@@ -608,30 +685,42 @@ class LeaveWatcher:
         while self._tasks:
             await asyncio.gather(*list(self._tasks), return_exceptions=True)
 
-    async def handle(self, event: Mapping[str, Any], adapter: Any, *, wired_at: float) -> str:
+    async def handle(self, event: Mapping[str, Any], adapter: Any, *, wired_at: float,
+                     secret_scope: Mapping[str, str] | None = None,
+                     secret_scope_home: str | None = None) -> str:
         key = None
-        try:
-            scope = scope_from(self._secret)
-            if scope is None or not owner_self_leave(event, scope.owner):
-                return "ignored"
-            if not _fresh(event, now=self._clock(), wired_at=wired_at):
-                return self._log("stale")
-            ledger = await asyncio.to_thread(LeaveLedger, self._ledger_path())
-            if not await asyncio.to_thread(ledger.claim, departure_key(event["event_id"])):
-                return self._log("replayed")  # an earlier delivery owns this departure
-            key = departure_key(event["event_id"])
-            outcome = await self._act(scope, event["room_id"], event["event_id"], adapter)
-            await asyncio.to_thread(ledger.settle, key, outcome)
-            return outcome
-        except Exception as exc:  # noqa: BLE001 - never breaks the sync loop
-            logger.info("matrix-utils leave outcome=error class=%s", type(exc).__name__)
-            if key is not None:  # the claim stays: a failed departure is never retried by a replay
-                with contextlib.suppress(Exception):
-                    def _settle_error() -> None:
-                        LeaveLedger(self._ledger_path()).settle(key, "error")
+        with _with_secret_scope(secret_scope, secret_scope_home,
+                                allow_launch_body=not _is_secondary_adapter(adapter)):
+            try:
+                scope = scope_from(self._secret)
+                if scope is None or not owner_self_leave(event, scope.owner):
+                    return "ignored"
+                if not _fresh(event, now=self._clock(), wired_at=wired_at):
+                    return self._log("stale")
+                ledger = await asyncio.to_thread(LeaveLedger, self._ledger_path())
+                if not await asyncio.to_thread(ledger.claim, departure_key(event["event_id"])):
+                    return self._log("replayed")  # an earlier delivery owns this departure
+                key = departure_key(event["event_id"])
+                outcome = await self._act(scope, event["room_id"], event["event_id"], adapter)
+                await asyncio.to_thread(ledger.settle, key, outcome)
+                return outcome
+            except Exception as exc:  # noqa: BLE001 - never breaks the sync loop
+                if _is_unscoped_secret_error(exc):
+                    if key is not None:
+                        with contextlib.suppress(Exception):
+                            def _settle_unscoped() -> None:
+                                LeaveLedger(self._ledger_path()).settle(key, "no-secret-scope")
 
-                    await asyncio.to_thread(_settle_error)
-            return "error"
+                            await asyncio.to_thread(_settle_unscoped)
+                    return self._log("no-secret-scope")
+                logger.info("matrix-utils leave outcome=error class=%s", type(exc).__name__)
+                if key is not None:  # the claim stays: a failed departure is never retried by a replay
+                    with contextlib.suppress(Exception):
+                        def _settle_error() -> None:
+                            LeaveLedger(self._ledger_path()).settle(key, "error")
+
+                        await asyncio.to_thread(_settle_error)
+                return "error"
 
     async def _act(self, scope: Scope, room: str, event_id: str, adapter: Any) -> str:
         if self._settle_s > 0:

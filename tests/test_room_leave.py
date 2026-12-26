@@ -2398,3 +2398,584 @@ def test_r5_failed_departure_reopens_ledger_off_event_loop(tmp_path, store, sess
     assert _deliver(watcher, Adapter(store), _leave(), hs) == "error"
     assert len(init_threads) == 2  # once for claim, once for error settle
     assert all(tid != loop_thread_id for tid in init_threads)
+
+
+# ── multiplexed gateway: real agent.secret_scope (no injected get_secret) ────────────────────────────────────
+
+@pytest.fixture
+def multiplex_on(home, monkeypatch):
+    """Enable real ``agent.secret_scope`` multiplexing with no scope installed; restore cleanly on teardown."""
+    import agent.secret_scope as ss
+
+    try:
+        import tui_gateway.launch_profile_policy as lpp
+    except ImportError:
+        lpp = None
+    if lpp is not None and hasattr(lpp, "_snapshot"):
+        monkeypatch.setattr(lpp, "_snapshot", None)
+
+    prev_active = ss._MULTIPLEX_ACTIVE
+    prev_token = ss.set_secret_scope(None)
+    prev_launch_token = ss._LAUNCH_BODY_SCOPE.set(None) if hasattr(ss, "_LAUNCH_BODY_SCOPE") else None
+    ss.set_multiplex_active(True)
+    try:
+        assert ss.is_multiplex_active() is True
+        assert ss.current_secret_scope() is None
+        yield ss
+    finally:
+        ss.set_multiplex_active(prev_active)
+        if prev_launch_token is not None:
+            ss._LAUNCH_BODY_SCOPE.reset(prev_launch_token)
+        ss.reset_secret_scope(prev_token)
+
+
+def _unscoped_watcher(hs, tmp_path):
+    """LeaveWatcher with NO injected ``get_secret``: every secret read goes through real ``agent.secret_scope``."""
+    def rooms(scope):
+        return nr.MatrixRooms(scope, httpx.AsyncClient(base_url=scope.homeserver,
+                                                       transport=httpx.MockTransport(hs.handler)))
+    return rl.LeaveWatcher(lambda: tmp_path / "leave.db", rooms=rooms, settle_s=0)
+
+
+def test_multiplex_factory_captures_secret_scope_and_serves_unscoped_event(
+        tmp_path, home, store, sessions, multiplex_on, monkeypatch, caplog):
+    """Under real multiplexing (no injected get_secret, no scope at sync-event time), factory() captures the
+    profile's secret scope and profile_home installed during adapter.connect(), and the sync callback installs
+    and resets it around the leave handler without ever reading os.environ."""
+    from mautrix.types import StateEvent
+
+    ss = multiplex_on
+    # Decoy env values must never be consulted while multiplexing is active.
+    monkeypatch.setenv("MATRIX_ALLOWED_USERS", "@decoy:example.invalid")
+    monkeypatch.setenv("MATRIX_HOME_ROOM", ROOM)
+
+    hs = Homeserver()
+    watcher = _unscoped_watcher(hs, tmp_path)
+    native, adapter = NativeClient(), Adapter(store)
+
+    tok = ss.set_secret_scope(SECRETS, profile_home=str(home))
+    try:
+        watcher.factory(native, adapter)
+    finally:
+        ss.reset_secret_scope(tok)
+
+    assert ss.current_secret_scope() is None and ss.current_secret_scope_home() is None
+
+    event = _leave()
+    hs.events[LEAVE] = dict(event)
+
+    async def deliver():
+        assert ss.current_secret_scope() is None
+        await native.handlers[0][1](StateEvent.deserialize(dict(event)))
+        await watcher.drain()
+        assert ss.current_secret_scope() is None and ss.current_secret_scope_home() is None
+
+    with caplog.at_level(logging.INFO):
+        asyncio.run(deliver())
+
+    ours = _our_logs(caplog)
+    assert len(ours) == 1
+    assert "UnscopedSecretError" not in ours[0] and "outcome=error" not in ours[0]
+    if PATCHED_CORE:
+        assert "outcome=unbound" in ours[0] and "bot-leave=forgotten" in ours[0]
+        assert _unlinked(store, sessions["room"]) and _unlinked(store, sessions["thread"])
+        assert _alive(store, sessions["other_room"])
+        assert _posts(hs) == [
+            ("POST", f"/_matrix/client/v3/rooms/{ROOM}/leave"),
+            ("POST", f"/_matrix/client/v3/rooms/{ROOM}/forget"),
+        ]
+    else:
+        assert "outcome=unsupported" in ours[0]
+        assert ("GET", f"/_matrix/client/v3/rooms/{ROOM}/context/{LEAVE}") in hs.requests
+        assert [row[1] for row in _rows(tmp_path)] == ["unsupported"]
+
+
+def test_multiplex_home_room_secret_read_in_worker_thread_protects_room(
+        tmp_path, home, store, sessions, multiplex_on, caplog):
+    """The worker-thread secret read in ``protected()`` (``MATRIX_HOME_ROOM`` via ``asyncio.to_thread``) inherits
+    the installed secret scope and protects the home room without raising ``UnscopedSecretError``."""
+    ss = multiplex_on
+    hs = Homeserver()
+    watcher = _unscoped_watcher(hs, tmp_path)
+    native, adapter = NativeClient(), Adapter(store)
+
+    tok = ss.set_secret_scope(SECRETS | {"MATRIX_HOME_ROOM": ROOM}, profile_home=str(home))
+    try:
+        watcher.factory(native, adapter)
+    finally:
+        ss.reset_secret_scope(tok)
+
+    event = _leave()
+    hs.events[LEAVE] = dict(event)
+
+    async def deliver():
+        await native.handlers[0][1](dict(event))
+        await watcher.drain()
+        assert ss.current_secret_scope() is None and ss.current_secret_scope_home() is None
+
+    with caplog.at_level(logging.INFO):
+        asyncio.run(deliver())
+
+    ours = _our_logs(caplog)
+    assert len(ours) == 1 and "outcome=protected" in ours[0] and "UnscopedSecretError" not in ours[0]
+    assert [row[1] for row in _rows(tmp_path)] == ["protected"]
+    assert all(_alive(store, entry) for entry in sessions.values()) and _posts(hs) == []
+
+
+def test_multiplex_no_secret_scope_fails_closed_with_clear_outcome(
+        tmp_path, home, store, sessions, multiplex_on, monkeypatch, caplog):
+    """When multiplexing is active and no valid secret scope was captured or installed (and ``launch_body`` is
+    unavailable), the handler never reads ``os.environ``, touches nothing, and fails closed with
+    ``outcome=no-secret-scope`` (not an exception class)."""
+    import sys
+
+    ss = multiplex_on
+    monkeypatch.setitem(sys.modules, "tui_gateway.launch_profile_policy", None)
+    for name, value in SECRETS.items():
+        monkeypatch.setenv(name, value)
+
+    hs = Homeserver()
+    watcher = _unscoped_watcher(hs, tmp_path)
+    native, adapter = NativeClient(), Adapter(store)
+    watcher.factory(native, adapter)  # wired with NO scope installed
+
+    event = _leave()
+    hs.events[LEAVE] = dict(event)
+
+    async def deliver():
+        await native.handlers[0][1](dict(event))
+        await watcher.drain()
+        direct = await watcher.handle(dict(event), adapter, wired_at=time.time() - 60)
+        assert ss.current_secret_scope() is None and ss.current_secret_scope_home() is None
+        return direct
+
+    with caplog.at_level(logging.INFO):
+        direct_outcome = asyncio.run(deliver())
+
+    assert direct_outcome == "no-secret-scope"
+    ours = _our_logs(caplog)
+    assert len(ours) == 2
+    for line in ours:
+        assert "outcome=no-secret-scope" in line
+        assert "UnscopedSecretError" not in line and "class=" not in line and "outcome=error" not in line
+    assert hs.requests == [] and _rows(tmp_path) == []
+    assert all(_alive(store, entry) for entry in sessions.values())
+
+
+def test_multiplex_secret_scope_is_reset_on_exception_and_cancellation_and_never_leaks(
+        tmp_path, home, store, sessions, multiplex_on):
+    """The installed secret scope is always reset on normal return, caught exception, and uncaught BaseException
+    (CancelledError), restoring whatever scope was installed before (None or an outer scope)."""
+    ss = multiplex_on
+    adapter = Adapter(store)
+    observed_in_handler: list[tuple[dict[str, str], str | None]] = []
+    mode = {"action": "raise"}
+
+    def rooms(scope):
+        observed_in_handler.append((dict(ss.current_secret_scope() or {}), ss.current_secret_scope_home()))
+        if mode["action"] == "raise":
+            raise RuntimeError("synthetic boom")
+        raise asyncio.CancelledError("synthetic cancel")
+
+    watcher = rl.LeaveWatcher(lambda: tmp_path / "leave.db", rooms=rooms, settle_s=0)
+    wired_at = time.time() - 60
+    profile_home = str(tmp_path / "scoped-home")
+    outer_scope = {"OUTER_KEY": "outer-val"}
+    outer_home = str(tmp_path / "outer-home")
+
+    native = NativeClient()
+    tok = ss.set_secret_scope(SECRETS, profile_home=profile_home)
+    try:
+        watcher.factory(native, adapter)
+    finally:
+        ss.reset_secret_scope(tok)
+
+    async def exercise():
+        # 1. Normal return (stale) in caller's own context: starts None, ends None.
+        assert ss.current_secret_scope() is None and ss.current_secret_scope_home() is None
+        outcome = await watcher.handle(
+            _leave(event_id="$stale-reset", age=rl.LEAVE_MAX_AGE_S + 30), adapter, wired_at=wired_at,
+            secret_scope=SECRETS, secret_scope_home=profile_home)
+        assert outcome == "stale"
+        assert ss.current_secret_scope() is None and ss.current_secret_scope_home() is None
+
+        # 2. Caught exception inside _act: sees captured scope + profile_home, returns "error", resets to None.
+        mode["action"] = "raise"
+        outcome = await watcher.handle(
+            _leave(event_id="$err-reset"), adapter, wired_at=wired_at,
+            secret_scope=SECRETS, secret_scope_home=profile_home)
+        assert outcome == "error"
+        assert ss.current_secret_scope() is None and ss.current_secret_scope_home() is None
+        assert observed_in_handler[-1] == (SECRETS, profile_home)
+
+        # 3. Uncaught BaseException (CancelledError) with an outer scope active: restores outer scope + home.
+        outer_tok = ss.set_secret_scope(outer_scope, profile_home=outer_home)
+        try:
+            mode["action"] = "cancel"
+            with pytest.raises(asyncio.CancelledError):
+                await watcher.handle(
+                    _leave(event_id="$cancel-reset"), adapter, wired_at=wired_at,
+                    secret_scope=SECRETS, secret_scope_home=profile_home)
+            assert ss.current_secret_scope() == outer_scope
+            assert ss.current_secret_scope_home() == outer_home
+            assert observed_in_handler[-1] == (SECRETS, profile_home)
+        finally:
+            ss.reset_secret_scope(outer_tok)
+
+        # 4. Through factory() callback on exception: no leak after drain.
+        mode["action"] = "raise"
+        await native.handlers[0][1](_leave(event_id="$err-factory"))
+        await watcher.drain()
+        assert ss.current_secret_scope() is None and ss.current_secret_scope_home() is None
+        assert observed_in_handler[-1] == (SECRETS, profile_home)
+
+    asyncio.run(exercise())
+
+
+def test_multiplex_concurrent_handlers_do_not_see_each_others_scope(tmp_path, store, multiplex_on, caplog):
+    """Two profiles wired through the same LeaveWatcher run concurrent leave handlers with no ambient scope:
+    each task (and its asyncio.to_thread worker) sees only its own captured scope and profile_home, never the
+    other's, and nothing leaks once both finish."""
+    ss = multiplex_on
+    owner_a, bot_a = "@owner-a:example.invalid", "@bot-a:example.invalid"
+    owner_b, bot_b = "@owner-b:example.invalid", "@bot-b:example.invalid"
+    room_a, leave_a = "!a:example.invalid", "$leave-a"
+    room_b, leave_b = "!b:example.invalid", "$leave-b"
+    home_a, home_b = str(tmp_path / "profile-a"), str(tmp_path / "profile-b")
+    secrets_a = {
+        "MATRIX_ALLOWED_USERS": owner_a, "MATRIX_ALLOWED_ROOMS": MAIN, "MATRIX_E2EE_MODE": "required",
+        "MATRIX_HOMESERVER": HOMESERVER, "MATRIX_ACCESS_TOKEN": "token-profile-a",
+        "MATRIX_HOME_ROOM": room_a, "PROFILE_MARKER": "A",
+    }
+    secrets_b = {
+        "MATRIX_ALLOWED_USERS": owner_b, "MATRIX_ALLOWED_ROOMS": MAIN, "MATRIX_E2EE_MODE": "required",
+        "MATRIX_HOMESERVER": HOMESERVER, "MATRIX_ACCESS_TOKEN": "token-profile-b",
+        "MATRIX_HOME_ROOM": room_b, "PROFILE_MARKER": "B",
+    }
+    ev_a = _leave(event_id=leave_a, room=room_a, user=owner_a)
+    ev_b = _leave(event_id=leave_b, room=room_b, user=owner_b)
+
+    profiles = {
+        "token-profile-a": ("A", owner_a, bot_a, room_a, leave_a, ev_a),
+        "token-profile-b": ("B", owner_b, bot_b, room_b, leave_b, ev_b),
+    }
+    seen: dict[str, list[tuple[str | None, str | None, str | None]]] = {"A": [], "B": []}
+    entered: dict[str, asyncio.Event] = {}
+
+    def make_rooms(scope):
+        tag, owner, bot, room, leave_id, ev = profiles[scope.token]
+        seen[tag].append((ss.get_secret("PROFILE_MARKER"), ss.get_secret("MATRIX_ACCESS_TOKEN"),
+                          ss.current_secret_scope_home()))
+
+        async def transport(request: httpx.Request) -> httpx.Response:
+            path = unquote(request.url.path)
+            assert request.headers["Authorization"] == f"Bearer {scope.token}"
+            if path == "/_matrix/client/v3/account/whoami":
+                entered[tag].set()
+                other = "B" if tag == "A" else "A"
+                await asyncio.wait_for(entered[other].wait(), timeout=5.0)
+                seen[tag].append((ss.get_secret("PROFILE_MARKER"), ss.get_secret("MATRIX_ACCESS_TOKEN"),
+                                  ss.current_secret_scope_home()))
+                thread_view = await asyncio.to_thread(
+                    lambda: (ss.get_secret("PROFILE_MARKER"), ss.get_secret("MATRIX_ACCESS_TOKEN"),
+                             ss.current_secret_scope_home())
+                )
+                seen[tag].append(thread_view)
+                return httpx.Response(200, json={"user_id": bot})
+            if path == f"/_matrix/client/v3/rooms/{room}/event/{leave_id}":
+                return httpx.Response(200, json=ev)
+            if path == f"/_matrix/client/v3/rooms/{room}/context/{leave_id}":
+                state = [{"type": "m.room.create", "state_key": "", "content": {}},
+                         _member(room, owner, "join", "$owner-joined"),
+                         _member(room, bot, "join")]
+                return httpx.Response(200, json={"event": ev, "state": state, "events_before": [], "events_after": []})
+            if path == f"/_matrix/client/v3/rooms/{room}/members":
+                chunk = [_member(room, bot, "join"), _member(room, owner, "leave", leave_id)]
+                return httpx.Response(200, json={"chunk": chunk})
+            return httpx.Response(404, json={"errcode": "M_NOT_FOUND"})
+
+        return nr.MatrixRooms(scope, httpx.AsyncClient(base_url=scope.homeserver,
+                                                       transport=httpx.MockTransport(transport)))
+
+    watcher = rl.LeaveWatcher(lambda: tmp_path / "leave.db", rooms=make_rooms, settle_s=0)
+    native_a, native_b = NativeClient(), NativeClient()
+    adapter_a, adapter_b = Adapter(store), Adapter(store)
+
+    tok_a = ss.set_secret_scope(secrets_a, profile_home=home_a)
+    try:
+        watcher.factory(native_a, adapter_a)
+    finally:
+        ss.reset_secret_scope(tok_a)
+
+    tok_b = ss.set_secret_scope(secrets_b, profile_home=home_b)
+    try:
+        watcher.factory(native_b, adapter_b)
+    finally:
+        ss.reset_secret_scope(tok_b)
+
+    assert ss.current_secret_scope() is None and ss.current_secret_scope_home() is None
+
+    async def deliver_both():
+        entered["A"] = asyncio.Event()
+        entered["B"] = asyncio.Event()
+        await asyncio.gather(native_a.handlers[0][1](ev_a), native_b.handlers[0][1](ev_b))
+        await watcher.drain()
+        assert ss.current_secret_scope() is None and ss.current_secret_scope_home() is None
+
+    with caplog.at_level(logging.INFO):
+        asyncio.run(deliver_both())
+
+    assert seen["A"] == [("A", "token-profile-a", home_a)] * 3
+    assert seen["B"] == [("B", "token-profile-b", home_b)] * 3
+    assert sorted(row[1] for row in _rows(tmp_path)) == ["protected", "protected"]
+    ours = _our_logs(caplog)
+    assert len(ours) == 2 and all("outcome=protected" in line for line in ours)
+    assert not any("UnscopedSecretError" in line for line in ours)
+
+
+def test_multiplex_captured_scope_snapshot_and_empty_scope(
+        tmp_path, home, store, sessions, multiplex_on, monkeypatch, caplog):
+    """Captured scopes are snapshotted at factory() time (later dict mutations cannot corrupt them), and a
+    valid empty scope ``{}`` resolves to ``ignored`` rather than ``no-secret-scope`` or reading ``os.environ``."""
+    ss = multiplex_on
+    hs = Homeserver()
+    adapter = Adapter(store)
+
+    # 1. Snapshot isolation: mutating the caller's dict after factory() leaves the captured scope intact.
+    mutable = dict(SECRETS | {"MATRIX_HOME_ROOM": ROOM})
+    watcher_snap = _unscoped_watcher(hs, tmp_path)
+    native_snap = NativeClient()
+    tok = ss.set_secret_scope(mutable, profile_home=str(home))
+    try:
+        watcher_snap.factory(native_snap, adapter)
+    finally:
+        ss.reset_secret_scope(tok)
+    mutable.clear()
+
+    ev_snap = _leave(event_id="$leave-snap")
+    hs.events["$leave-snap"] = dict(ev_snap)
+    hs.owner_event[ROOM] = "$leave-snap"
+
+    async def deliver_snap():
+        await native_snap.handlers[0][1](dict(ev_snap))
+        await watcher_snap.drain()
+        assert ss.current_secret_scope() is None
+
+    with caplog.at_level(logging.INFO):
+        asyncio.run(deliver_snap())
+    assert any("outcome=protected" in line for line in _our_logs(caplog))
+
+    # 2. Empty installed scope {} under multiplexing: does not read os.environ and does not log no-secret-scope.
+    caplog.clear()
+    for name, value in SECRETS.items():
+        monkeypatch.setenv(name, value)
+    hs_empty = Homeserver()
+    watcher_empty = _unscoped_watcher(hs_empty, tmp_path)
+    native_empty = NativeClient()
+    tok_empty = ss.set_secret_scope({}, profile_home=str(home))
+    try:
+        watcher_empty.factory(native_empty, adapter)
+    finally:
+        ss.reset_secret_scope(tok_empty)
+
+    async def deliver_empty():
+        await native_empty.handlers[0][1](_leave(event_id="$leave-empty"))
+        await watcher_empty.drain()
+        assert ss.current_secret_scope() is None
+
+    with caplog.at_level(logging.INFO):
+        asyncio.run(deliver_empty())
+    assert _our_logs(caplog) == [] and hs_empty.requests == []
+
+
+def test_stock_hermes_without_multiplexing_keeps_reading_os_environ(
+        tmp_path, home, store, sessions, monkeypatch, caplog):
+    """Stock Hermes (multiplex inactive, no scope installed at factory() or event time) behaves identically to
+    before: secrets resolve live from ``os.environ`` via ``agent.secret_scope.get_secret``."""
+    import agent.secret_scope as ss
+
+    assert not ss.is_multiplex_active()
+    assert ss.current_secret_scope() is None
+    for name, value in SECRETS.items():
+        monkeypatch.setenv(name, value)
+
+    hs = Homeserver()
+    watcher = _unscoped_watcher(hs, tmp_path)
+    native, adapter = NativeClient(), Adapter(store)
+    watcher.factory(native, adapter)
+    # Updating os.environ after wiring still takes effect in stock non-multiplex mode.
+    monkeypatch.setenv("MATRIX_HOME_ROOM", ROOM)
+
+    event = _leave()
+    hs.events[LEAVE] = dict(event)
+
+    async def deliver():
+        await native.handlers[0][1](dict(event))
+        await watcher.drain()
+        assert ss.current_secret_scope() is None
+
+    with caplog.at_level(logging.INFO):
+        asyncio.run(deliver())
+
+    ours = _our_logs(caplog)
+    assert len(ours) == 1 and "outcome=protected" in ours[0]
+    assert [row[1] for row in _rows(tmp_path)] == ["protected"]
+    assert all(_alive(store, entry) for entry in sessions.values()) and _posts(hs) == []
+
+
+def test_multiplex_default_profile_unscoped_factory_uses_launch_body_from_process_home_dotenv(
+        tmp_path, home, store, sessions, multiplex_on, caplog):
+    """Live default-profile topology under multiplexing: the primary adapter connects with NO secret scope
+    installed (so ``factory()`` captures ``None``), and sync events arrive with NO scope installed. With real
+    ``agent.secret_scope`` and real ``tui_gateway.launch_profile_policy.launch_body``, secrets resolve from the
+    isolated tmp process-home ``.env`` and full leave handling runs."""
+    import hermes_constants
+    from mautrix.types import StateEvent
+    from tui_gateway.launch_profile_policy import launch_body  # noqa: F401 - require real launch_body
+
+    ss = multiplex_on
+    assert hermes_constants.get_process_hermes_home() == home
+    assert not any(k.startswith("MATRIX_") for k in os.environ)
+    (home / ".env").write_text("\n".join(f"{k}={v}" for k, v in SECRETS.items()) + "\n", encoding="utf-8")
+
+    hs = Homeserver()
+    watcher = _unscoped_watcher(hs, tmp_path)
+    native, adapter = NativeClient(), Adapter(store)
+    assert ss.current_secret_scope() is None
+    watcher.factory(native, adapter)  # default profile: wired with NO secret scope installed
+
+    event = _leave()
+    hs.events[LEAVE] = dict(event)
+
+    async def deliver():
+        assert ss.current_secret_scope() is None
+        assert ss._LAUNCH_BODY_SCOPE.get() is None
+        await native.handlers[0][1](StateEvent.deserialize(dict(event)))
+        await watcher.drain()
+        assert ss.current_secret_scope() is None
+        assert ss._LAUNCH_BODY_SCOPE.get() is None
+
+    with caplog.at_level(logging.INFO):
+        asyncio.run(deliver())
+
+    ours = _our_logs(caplog)
+    assert len(ours) == 1
+    assert "no-secret-scope" not in ours[0] and "UnscopedSecretError" not in ours[0] and "outcome=error" not in ours[0]
+    if PATCHED_CORE:
+        assert "outcome=unbound" in ours[0] and "bot-leave=forgotten" in ours[0]
+        assert _unlinked(store, sessions["room"]) and _unlinked(store, sessions["thread"])
+        assert _alive(store, sessions["other_room"])
+        assert _posts(hs) == [
+            ("POST", f"/_matrix/client/v3/rooms/{ROOM}/leave"),
+            ("POST", f"/_matrix/client/v3/rooms/{ROOM}/forget"),
+        ]
+    else:
+        assert "outcome=unsupported" in ours[0]
+        assert ("GET", f"/_matrix/client/v3/rooms/{ROOM}/context/{LEAVE}") in hs.requests
+        assert [row[1] for row in _rows(tmp_path)] == ["unsupported"]
+
+
+def test_multiplex_captured_secondary_scope_wins_over_launch_body(
+        tmp_path, home, store, sessions, multiplex_on, caplog):
+    """A captured secondary-profile scope must always win over ``launch_body()`` and never fall through to the
+    launch profile's ``.env`` for missing keys (such as ``MATRIX_HOME_ROOM`` or launch-only secrets)."""
+    import hermes_constants
+    from tui_gateway.launch_profile_policy import launch_body
+
+    ss = multiplex_on
+    assert hermes_constants.get_process_hermes_home() == home
+    # Launch (default) profile's .env has DIFFERENT Matrix creds AND marks ROOM as MATRIX_HOME_ROOM.
+    launch_env = {
+        "MATRIX_ALLOWED_USERS": "@launch-owner:example.invalid",
+        "MATRIX_ALLOWED_ROOMS": "!launch-main:example.invalid",
+        "MATRIX_E2EE_MODE": "required",
+        "MATRIX_HOMESERVER": "https://launch.example.invalid",
+        "MATRIX_ACCESS_TOKEN": "launch-only-token",
+        "MATRIX_HOME_ROOM": ROOM,
+        "LAUNCH_ONLY_SECRET": "from-launch-profile",
+    }
+    (home / ".env").write_text("\n".join(f"{k}={v}" for k, v in launch_env.items()) + "\n", encoding="utf-8")
+
+    secondary_home = tmp_path / "profiles" / "work"
+    secondary_home.mkdir(parents=True)
+    observed: list[tuple[str | None, str | None, str | None, str | None, str | None]] = []
+
+    hs = Homeserver()
+
+    def rooms(scope):
+        observed.append((
+            ss.get_secret("MATRIX_ALLOWED_USERS"),
+            ss.get_secret("MATRIX_ACCESS_TOKEN"),
+            ss.get_secret("MATRIX_HOME_ROOM"),
+            ss.get_secret("LAUNCH_ONLY_SECRET"),
+            ss.current_secret_scope_home(),
+        ))
+        return nr.MatrixRooms(scope, httpx.AsyncClient(base_url=scope.homeserver,
+                                                       transport=httpx.MockTransport(hs.handler)))
+
+    watcher = rl.LeaveWatcher(lambda: tmp_path / "leave.db", rooms=rooms, settle_s=0)
+    native, adapter = NativeClient(), Adapter(store)
+    adapter._owner_profile = "work"
+
+    # Secondary adapter connects inside its own profile scope (no MATRIX_HOME_ROOM, no LAUNCH_ONLY_SECRET).
+    tok = ss.set_secret_scope(SECRETS, profile_home=str(secondary_home))
+    try:
+        watcher.factory(native, adapter)
+    finally:
+        ss.reset_secret_scope(tok)
+
+    event = _leave()
+    hs.events[LEAVE] = dict(event)
+
+    async def deliver():
+        # Even if launch_body() is active around delivery, the captured secondary scope must win with zero fall-through.
+        with launch_body():
+            await native.handlers[0][1](dict(event))
+            await watcher.drain()
+        assert ss.current_secret_scope() is None
+        assert ss._LAUNCH_BODY_SCOPE.get() is None
+
+    with caplog.at_level(logging.INFO):
+        asyncio.run(deliver())
+
+    assert observed == [(OWNER, "synthetic-bot-token", None, None, str(secondary_home))]
+    ours = _our_logs(caplog)
+    assert len(ours) == 1
+    # Launch .env set MATRIX_HOME_ROOM=ROOM; since secondary did NOT fall through, ROOM is NOT protected.
+    assert "outcome=protected" not in ours[0] and "UnscopedSecretError" not in ours[0]
+    expected_outcome = "outcome=unbound" if PATCHED_CORE else "outcome=unsupported"
+    assert expected_outcome in ours[0]
+
+
+def test_multiplex_unscoped_secondary_adapter_never_borrows_launch_body(
+        tmp_path, home, store, sessions, multiplex_on, caplog):
+    """A secondary adapter (``_owner_profile`` set) wired without a captured scope must fail closed with
+    ``outcome=no-secret-scope`` instead of borrowing the launch profile's ``.env`` via ``launch_body()``."""
+    import hermes_constants
+
+    ss = multiplex_on
+    assert hermes_constants.get_process_hermes_home() == home
+    (home / ".env").write_text("\n".join(f"{k}={v}" for k, v in SECRETS.items()) + "\n", encoding="utf-8")
+
+    hs = Homeserver()
+    watcher = _unscoped_watcher(hs, tmp_path)
+    native, adapter = NativeClient(), Adapter(store)
+    adapter._owner_profile = "work"
+    watcher.factory(native, adapter)  # secondary adapter wired with NO scope
+
+    event = _leave()
+    hs.events[LEAVE] = dict(event)
+
+    async def deliver():
+        await native.handlers[0][1](dict(event))
+        await watcher.drain()
+        assert ss.current_secret_scope() is None and ss._LAUNCH_BODY_SCOPE.get() is None
+
+    with caplog.at_level(logging.INFO):
+        asyncio.run(deliver())
+
+    ours = _our_logs(caplog)
+    assert len(ours) == 1 and "outcome=no-secret-scope" in ours[0]
+    assert "UnscopedSecretError" not in ours[0] and "outcome=error" not in ours[0]
+    assert hs.requests == [] and _rows(tmp_path) == []
+    assert all(_alive(store, entry) for entry in sessions.values())
