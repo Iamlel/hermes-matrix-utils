@@ -393,6 +393,14 @@ class MatrixRooms:
             response.raise_for_status()
             raise Unclear(f"HTTP {response.status_code}")
 
+    async def set_name(self, room_id: str, name: str) -> None:
+        """Set the room's ``m.room.name`` (``PUT /rooms/{roomId}/state/m.room.name/``)."""
+        response = await self.client.put(f"{self._room(room_id)}/state/m.room.name/", json={"name": name},
+                                         headers=self.headers)
+        if response.status_code != 200:
+            response.raise_for_status()
+            raise Unclear(f"HTTP {response.status_code}")
+
     async def leave(self, room_id: str) -> None:
         """Have the bot leave ``room_id`` (``POST /_matrix/client/v3/rooms/{roomId}/leave``)."""
         await self._post_action(f"{self._room(room_id)}/leave")

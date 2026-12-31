@@ -193,6 +193,36 @@ def _skip() -> dict[str, str]:
     return {"action": "skip", "reason": SKIP_REASON}
 
 
+def _title_to_mirror(text: Any) -> str | None:
+    """The sanitized name of a ``/title <name>`` message, or None (no name, refused, not ``/title``)."""
+    from .title_sync import sanitized, title_argument
+
+    name = title_argument(text)
+    return sanitized(name) if name is not None else None
+
+
+async def _schedule_title_mirror(event: Any, gateway: Any, source: Any, title: str) -> None:
+    """Follow an owner's ``/title <name>`` in the adapter-DM with a room rename (``title_sync``). Never in a Shared
+    Chat room, for an unauthorized sender, or when a pending reply prompt would take the text instead."""
+    try:
+        if _dm_source_scope(source) is None:
+            return
+        from .newroom import shared_chat_room
+
+        if await asyncio.to_thread(shared_chat_room, getattr(source, "chat_id", None)):
+            return
+        if not gateway._is_user_authorized_for_source(source):
+            return
+        key = gateway._session_key_for_source(source)
+        if _reply_prompt_takes(gateway, key, event):
+            return
+        from .title_sync import schedule
+
+        schedule(gateway, source, key, title)
+    except Exception:  # noqa: BLE001 - the rename is best effort; /title itself is untouched
+        logger.debug("matrix-utils title: not scheduled", exc_info=True)
+
+
 async def pre_gateway_dispatch(event: Any = None, gateway: Any = None, **_kwargs: Any) -> dict[str, str] | None:
     """In the owner's verified DM, rewrite a discovery request; outside it, drop (``skip``: no reply, no turn)
     exactly Utils' reserved forms that would otherwise become a model turn, be queued for one, or be answered.
@@ -215,6 +245,10 @@ async def pre_gateway_dispatch(event: Any = None, gateway: Any = None, **_kwargs
                 or getattr(event, "media_urls", None) or getattr(event, "media_types", None)):
             return None
         text = getattr(event, "text", None)
+        title = _title_to_mirror(text)
+        if title is not None:
+            await _schedule_title_mirror(event, gateway, source, title)
+            return None  # /title itself is always the gateway's: Utils only follows up on the room name
         token, command = discovery_token(text), _utils_command(text)
         if token is None and not command:
             return None  # ordinary input, or another command with arguments: untouched, no work at all
